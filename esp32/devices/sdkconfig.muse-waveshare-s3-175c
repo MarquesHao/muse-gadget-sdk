@@ -28,6 +28,12 @@ CONFIG_SPIRAM_FETCH_INSTRUCTIONS=y
 CONFIG_SPIRAM_RODATA=y
 CONFIG_SPIRAM_XIP_FROM_PSRAM=y
 CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y
+# Setup tasks' stacks in PSRAM (helper_task.h): during pairing the internal
+# heap's largest free block drops under the provisioning task's 8 KB stack
+# (about 7 KB after the setup Wi-Fi scan), so the task can't start and the
+# provision is refused. The fetch-instructions/rodata options above are its
+# prerequisites: provisioning writes NVS, which needs the cache left on.
+CONFIG_HOMEHUB_SETUP_TASKS_IN_PSRAM=y
 CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
 CONFIG_ESP32S3_DATA_CACHE_64KB=y
 CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y

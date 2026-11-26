@@ -66,6 +66,15 @@ void muse_ui_request_snapshot(void);
 /* Bench-only, from any task: select the touch tile without pretending a/s
  * are touch-menu navigation. No effect on non-touch boards. */
 void muse_ui_bench_page(bool settings);
+/* Bench-only, from any task: the LVGL task prints the dialog band's
+ * state (meeting flow state, band visibility, caption label text),
+ * so mode-switch prompt cleanup is provable hands-free. */
+void muse_ui_bench_band(void);
+/* Bench-only, from any task: the LVGL task prints the tileview's
+ * active tile (quick / face / settings) and whether a settings
+ * sub-page is open, so page restore after standby is provable
+ * hands-free. */
+void muse_ui_bench_page_probe(void);
 /* Display-only demo name for privacy-safe screenshots; no provisioning changes. */
 void muse_ui_bench_demo(bool enabled);
 #endif

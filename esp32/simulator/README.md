@@ -18,9 +18,9 @@ limitations under the License.
 
 This is a desktop preview of the Muse interface in a 412 x 412 SenseCAP
 Watcher window. It compiles the production `muse_ui.c`, state and text code,
-and the avatar renderer. Like the firmware, it uses
-`components/muse/avatar/muse_pixel.c` when present and the bundled default
-otherwise. Adding or removing the custom file takes effect on the next build.
+and the UI's backing-canvas code. The character's face is the frame
+library's, which the simulator does not play; the canvas is its black
+backing, as in the firmware.
 SDL supplies the display, mouse input, and timing while
 small host adapters stand in for ESP-IDF, FreeRTOS, Wi-Fi, Bluetooth, Link,
 settings, and power services.

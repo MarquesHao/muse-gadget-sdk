@@ -118,9 +118,13 @@ static const muse_lang_zh_entry_t MESSAGES_ZH[] = {
     /* Meeting mode (project V1.1) */
     { "MEETING - STARTING", "会议录音启动中" },
     { "MEETING STORAGE UNAVAILABLE", "会议存储不可用" },
+    { "MEETING STORAGE FULL", "会议存储已满" },
     { "MEETING OUT OF MEMORY", "内存不够，录不了会议" },
     { "MEETING SAVE FAILED", "会议录音保存失败" },
+    { "STORAGE FULL - SAVED %s", "存储已满，已保存 %s" },
     { "REC %02d:%02d", "录音 %02d:%02d" },
+    { "PRESS TOP KEY TO END", "按顶部键确认结束" },
+    { "TAP END MEETING FIRST", "先点屏幕上的结束会议" },
 };
 
 static const char *lookup_zh(const muse_lang_zh_entry_t *t, size_t n, const char *en)

@@ -79,6 +79,19 @@ void muse_hatch_set_resting(bool resting);
 /* Token set and Wi-Fi up: a press can start a turn. */
 bool muse_hatch_ready(void);
 
+/*
+ * Arms the next voice turn as a seamless-wake judge probe: its note
+ * carries `note_message` in the body's "message" field (a normal
+ * note's is empty), and if the reply's last message is exactly the
+ * sentinel (muse_wake_core.h), the session discards it at the
+ * settle — no speech is ever queued — and reports
+ * MUSE_HATCH_EV_DISCARDED instead. One-shot: consumed by the next
+ * muse_hatch_turn_begin(), cleared by muse_hatch_turn_cancel().
+ * Call before muse_hatch_turn_begin(). Backends without judge
+ * support accept and ignore it.
+ */
+void muse_hatch_turn_arm_judge(const char *note_message);
+
 /* Press: connects if needed and starts streaming speech to the VM. */
 void muse_hatch_turn_begin(void);
 /* 16 kHz mono speech, in order, from press to release. */
@@ -96,6 +109,8 @@ typedef enum {
                             * drain remaining audio after either outcome */
     MUSE_HATCH_EV_ERROR,    /* turn failed; text says why */
     MUSE_HATCH_EV_SENT,     /* the VM has acknowledged the note */
+    MUSE_HATCH_EV_DISCARDED, /* judge probe: the reply was the sentinel, nothing was
+                              * queued for speech and nothing must be shown or said */
 } muse_hatch_ev_t;
 
 /* Non-blocking; copies the event's text. Events of cancelled turns are dropped. */

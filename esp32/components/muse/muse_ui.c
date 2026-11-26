@@ -38,11 +38,11 @@
 #include "muse_chat.h"
 #include "muse_console.h"
 #include "muse_frames.h"
+#include "muse_gesture.h"
 #include "muse_lang.h"
 #include "muse_link.h"
 #include "muse_mem.h"
 #include "muse_menu.h"
-#include "muse_pixel.h"
 #include "muse_settings.h"
 #include "muse_settings_ui.h"
 #include "muse_state.h"
@@ -104,6 +104,7 @@ static bool s_small;
 static bool s_tall;         /* compact, with room above and below Muse (StickS3) */
 static bool s_long;         /* tall enough for a page of the reply under Muse */
 static int s_canvas_px;     /* Muse's size on screen */
+#define MUSE_FACE_GRID 64   /* Muse's size is a whole number of these layout cells */
 static int s_dy;            /* full layout: offset from a 466 px tall screen */
 static lv_indev_t *s_indev;
 static lv_obj_t *s_tv;
@@ -130,6 +131,12 @@ static lv_obj_t *s_qset_segments[MUSE_GADGET_MODE_COUNT], *s_qset_segment_labels
  * the segmented control, plus a brightness slider next to the volume. */
 static lv_obj_t *s_qset_mode_rows[MUSE_GADGET_MODE_COUNT], *s_qset_mode_checks[MUSE_GADGET_MODE_COUNT];
 static lv_obj_t *s_qset_bri_sl;
+static lv_obj_t *s_qset_spk_btn, *s_qset_spk_icon, *s_qset_spk_txt;
+static int s_qset_shown_spk = -1;   /* speaker state the quick tile's toggle last painted */
+#if LV_USE_SNAPSHOT
+static volatile bool s_bench_band;   /* >ui.band probe request, serviced in update_status */
+static volatile bool s_bench_page_probe;   /* >ui.page probe request, serviced in update_status */
+#endif
 static bool s_qset_syncing;   /* quickset_refresh is setting the slider itself */
 static int s_qset_shown_mode = -1, s_qset_shown_vol = -1, s_qset_shown_bri = -1;   /* what the tile last painted */
 /* Keep these names in sync with GADGET_MODE_NAMES in muse_settings_ui.c:
@@ -146,11 +153,11 @@ static bool ui_lang_zh(void)
 }
 
 static const char *const QUICK_MODE_NAMES_EN[MUSE_GADGET_MODE_COUNT] = {
-    "Voice call", "Text replies", "Meeting",
+    "Voice talk", "Text replies", "Meeting",
 };
 #if CONFIG_MUSE_CJK_FONT
 static const char *const QUICK_MODE_NAMES_ZH[MUSE_GADGET_MODE_COUNT] = {
-    "语音通话", "文字回复", "会议录音",
+    "语音对讲", "文字回复", "会议录音",
 };
 #endif
 static const char *quick_mode_name(int i)
@@ -164,6 +171,13 @@ static const char *quick_mode_name(int i)
 }
 _Static_assert(MUSE_GADGET_MODE_COUNT == 3, "QUICK_MODE_NAMES names every gadget mode");
 
+/* Modes offered on the quick tile: all three, same list as the
+ * settings page's (muse_settings_ui.c). Only the tap-to-call
+ * gesture inside voice mode is sealed off (muse_voice.c), not
+ * the mode itself. */
+static const int SELECTABLE_MODES[] = { MUSE_GADGET_MODE_CALL, MUSE_GADGET_MODE_TEXT, MUSE_GADGET_MODE_MEETING };
+#define SELECTABLE_MODE_COUNT (int)(sizeof(SELECTABLE_MODES) / sizeof(SELECTABLE_MODES[0]))
+
 /* The tileview scroll offset with the face tile settled on screen. The
  * face is the middle tile (quick settings to its left, settings to its
  * right), so a settled face reads one tile width, not zero; the checks
@@ -174,6 +188,18 @@ static int face_scroll_x(void)
     return s_face ? lv_obj_get_x(s_face) : 0;
 }
 
+/* The swipe guesser's verdict on the press in flight (Hugh,
+ * 2026-11-22: page flips fired on drags that were meant for a
+ * slider or a vertical scroll, because LVGL commits its scroll
+ * routing at 10 px of bare majority). While a press is undecided
+ * or has locked vertical, the tileview is not scrollable at all,
+ * so no page flip can start; a horizontal lock opens it, and
+ * LVGL's per-event scroll deltas mean opening it mid-gesture does
+ * not jump. Fed by the indev callbacks below (PRESSED/RELEASED
+ * reach indev callbacks before the objects'; PRESSING never does)
+ * and by a per-frame poll in frame_tick. */
+static muse_gesture_t s_swipe_guess;
+
 static void update_tileview_swipe(void)
 {
     if (!s_tv) return;
@@ -181,9 +207,27 @@ static void update_tileview_swipe(void)
 #if CONFIG_MUSE_VOICE_NOTE_TOGGLE
     enabled = enabled && !s_note_listening;
 #endif
+    enabled = enabled && (!s_swipe_guess.down || s_swipe_guess.axis == MUSE_AXIS_HOR);
     if (enabled != lv_obj_has_flag(s_tv, LV_OBJ_FLAG_SCROLLABLE)) {
         lv_obj_set_flag(s_tv, LV_OBJ_FLAG_SCROLLABLE, enabled);
     }
+}
+
+static void on_swipe_guess_press(lv_event_t *e)
+{
+    (void)e;
+    if (!s_indev) return;
+    lv_point_t p;
+    lv_indev_get_point(s_indev, &p);
+    muse_gesture_press(&s_swipe_guess, p.x, p.y);
+    update_tileview_swipe();
+}
+
+static void on_swipe_guess_release(lv_event_t *e)
+{
+    (void)e;
+    muse_gesture_release(&s_swipe_guess);
+    update_tileview_swipe();
 }
 
 static void tile_changed_cb(lv_event_t *e)
@@ -285,7 +329,7 @@ static bool s_dot_applied = true;   /* the dot's visibility as last applied */
  * state dot. The row now starts below the arc; the arc does not move.
  * FACE_DY: the character rested hard against the top edge; it now sits
  * this much lower. The frame player shifts by the same amount
- * (FR_FACE_DY in muse_frames.c), so the pixel fallback and the frame
+ * (FR_FACE_DY in muse_frames.c), so the backing canvas and the frame
  * library agree. */
 #define STATUS_ROW_Y_MINIMAL 34
 #define FACE_DY 20
@@ -366,7 +410,6 @@ static int s_preview_brightness = -1;
 static int s_shown_page = -1;
 static int s_shown_speaker = -1;
 static muse_mode_t s_last_mode = MUSE_MODE_COUNT;
-static muse_mode_t s_last_epaper_pose = MUSE_MODE_COUNT;
 
 /*
  * While Muse is thinking or speaking it shrinks to make room for the reply:
@@ -387,6 +430,279 @@ enum { ANSWER_HEARD, ANSWER_READ };
 static answer_layout_t s_answers[2];
 static int s_answer = -1;       /* the layout showing, or -1 */
 static int s_page_for = -1;     /* the layout the reply's page is sized for */
+
+/* Manual paging of the dialog text (Hugh, 2026-11-22). The first
+ * attempt dragged the label by pixels and never engaged on the real
+ * device: the voice task pre-pages every reply into pages of exactly
+ * the band's two lines, so the label's overflow was always <= 0 and
+ * the handler bailed on every drag. What Hugh felt as "flipping too
+ * fast" was the speaker advancing those pages, not any scrolling.
+ *
+ * So the drag now works at the level the text is actually paged at.
+ * The tick remembers every distinct page the band shows (in PSRAM);
+ * a vertical drag takes over and flips through that history a page
+ * at a time, and while it holds, newly spoken pages only append —
+ * the screen stays on the page being read. A page indicator (2/5)
+ * appears the moment the drag takes over, so the takeover is
+ * visible. The hold ends when the band goes away.
+ *
+ * A caption that arrives unpaged and taller than the viewport (a
+ * long status line) keeps the older pixel drag: s_dialog_manual
+ * holds its offset and the tick honours it instead of the timed
+ * auto-scroll. The two modes are chosen per drag, by whether the
+ * showing label overflows its viewport. */
+static int s_dialog_manual = -1;   /* px offset the user's drag holds; -1: auto-scroll */
+static bool s_dialog_dragging;
+static bool s_dialog_drag_took;    /* the press moved far enough to take over */
+static bool s_dialog_drag_yielded; /* the guesser gave this drag to the page swipe */
+static muse_gesture_t s_dialog_guess;   /* this band's own intent guesser */
+static int s_dialog_drag_mode;     /* 1: pixel drag, 2: page flips */
+static lv_coord_t s_dialog_drag_y; /* pointer's y at the press (the pixel drag's base) */
+static lv_coord_t s_dialog_last_y; /* pointer at the previous event (page flips) */
+static int s_dialog_drag_base;     /* the offset showing when the drag took over */
+static int s_dialog_page_acc;      /* px travelled since the last page flip */
+
+#define DIALOG_PAGES 16            /* pages of history kept per showing */
+#define DIALOG_PAGE_STEP 36        /* px of drag per page flip */
+static char (*s_page_hist)[MUSE_CAPTION_MAX];   /* PSRAM, allocated on first use */
+static int s_page_count;
+static int s_page_view = -1;       /* page being read; -1: following the live text */
+static lv_obj_t *s_dialog_page_lbl;
+
+static void dialog_page_indicator(void)
+{
+    if (!s_dialog_page_lbl) {
+        return;
+    }
+    if (s_page_view < 0 || s_page_count < 2) {
+        lv_obj_add_flag(s_dialog_page_lbl, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    char buf[24];
+    snprintf(buf, sizeof(buf), "%d/%d", s_page_view + 1, s_page_count);
+    lv_label_set_text(s_dialog_page_lbl, buf);
+    lv_obj_remove_flag(s_dialog_page_lbl, LV_OBJ_FLAG_HIDDEN);
+}
+
+/* Remember a page the band is showing. Called by the tick with each
+ * fresh caption; consecutive duplicates (the same page re-rendered)
+ * are not history. */
+static void dialog_pages_note(const char *text)
+{
+    if (!text || !text[0]) {
+        return;
+    }
+    if (!s_page_hist) {
+        s_page_hist = heap_caps_malloc(DIALOG_PAGES * sizeof(*s_page_hist), MUSE_BIG_CAPS);
+        if (!s_page_hist) {
+            return;   /* no PSRAM: paging by hand just stays unavailable */
+        }
+    }
+    if (s_page_count && !strcmp(s_page_hist[s_page_count - 1], text)) {
+        return;
+    }
+    if (s_page_count >= DIALOG_PAGES) {
+        return;   /* a very long reply: the first pages stay reachable */
+    }
+    strlcpy(s_page_hist[s_page_count++], text, MUSE_CAPTION_MAX);
+    if (s_page_view >= 0) {
+        dialog_page_indicator();   /* the total grew under the reader */
+    }
+}
+
+static void dialog_page_render(void)
+{
+    lv_obj_t *lbl = s_answer >= 0 ? s_reply_lbl : s_caption_lbl;
+    if (lbl && s_page_view >= 0 && s_page_view < s_page_count) {
+        lv_label_set_text(lbl, s_page_hist[s_page_view]);
+    }
+    dialog_page_indicator();
+}
+
+/* The meeting flow's button (Hugh's flow, 2026-11-22): one button in
+ * the dialog band, three labels by state — start in ASK, end in
+ * RECORDING, cancel in CONFIRM. It only posts a request; the voice
+ * task owns the flow (muse_state_meeting_*). */
+static lv_obj_t *s_meet_btn, *s_meet_btn_lbl;
+static int s_meet_shown = -1;   /* the flow state the button last painted */
+static bool s_meet_prompt;      /* the ASK prompt is ours on the caption label */
+
+static void on_meet_btn(lv_event_t *e)
+{
+    (void)e;
+    muse_state_poke();
+    switch (muse_state_meeting_ui()) {
+        case MUSE_MEET_UI_ASK:
+            muse_state_meeting_request(MUSE_MEET_REQ_START);
+            break;
+        case MUSE_MEET_UI_RECORDING:
+            muse_state_meeting_request(MUSE_MEET_REQ_END_ASK);
+            break;
+        case MUSE_MEET_UI_CONFIRM:
+            muse_state_meeting_request(MUSE_MEET_REQ_END_CANCEL);
+            break;
+        default:
+            break;
+    }
+}
+
+/* Per-frame meeting band upkeep, called from the dialog tick with the
+ * current caption text. The button follows the published flow state;
+ * in ASK with nothing else to say, the band itself asks the question
+ * (a real caption — the SAVED hint after a session — outranks the
+ * prompt while it is up). */
+static void meeting_band_update(const char *caption_text)
+{
+    if (!s_dialog || !s_meet_btn) {
+        return;
+    }
+    int ms = muse_state_meeting_ui();
+    bool text_up = caption_text && caption_text[0];
+    if (text_up) {
+        s_meet_prompt = false;   /* the label carries a real caption now */
+    }
+    if (ms != s_meet_shown) {
+        s_meet_shown = ms;
+        lv_obj_set_flag(s_meet_btn, LV_OBJ_FLAG_HIDDEN, ms == MUSE_MEET_UI_NONE);
+        /* The page dots stay up: the button moved clear of them
+         * (see its build), so there is nothing left to hide. */
+        if (ms == MUSE_MEET_UI_ASK) {
+            lv_label_set_text(s_meet_btn_lbl, ui_lang_zh() ? "开始会议记录" : "Start recording");
+        } else if (ms == MUSE_MEET_UI_RECORDING) {
+            lv_label_set_text(s_meet_btn_lbl, ui_lang_zh() ? "结束会议" : "End meeting");
+        } else if (ms == MUSE_MEET_UI_CONFIRM) {
+            lv_label_set_text(s_meet_btn_lbl, ui_lang_zh() ? "取消" : "Cancel");
+        }
+        if (ms != MUSE_MEET_UI_ASK) {
+            /* Leaving ASK with our prompt still on the band and no
+             * real caption over it: the prompt is ours, so it comes
+             * down with the flow state. This has to run before the
+             * flag is cleared — the cleanup used to sit in a tail
+             * branch that read the flag after this block had already
+             * cleared it, so it never fired, and switching from
+             * Meeting back to Voice talk left "Start meeting
+             * recording?" sitting on the face until some unrelated
+             * caption happened by (Hugh, 2026-11-24). */
+            if (ms == MUSE_MEET_UI_NONE && s_meet_prompt && !text_up) {
+                lv_label_set_text(s_caption_lbl, "");
+                lv_obj_add_flag(s_dialog, LV_OBJ_FLAG_HIDDEN);
+            }
+            s_meet_prompt = false;
+        }
+    }
+    if (ms == MUSE_MEET_UI_ASK && !text_up) {
+        if (!s_meet_prompt) {
+            lv_label_set_text(s_caption_lbl,
+                              ui_lang_zh() ? "要开始会议记录吗？" : "Start meeting recording?");
+            s_meet_prompt = true;
+        }
+        lv_obj_remove_flag(s_dialog, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_caption_lbl, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void on_dialog_press(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        s_dialog_dragging = false;
+        muse_gesture_release(&s_dialog_guess);
+        return;
+    }
+    if (code != LV_EVENT_PRESSED && code != LV_EVENT_PRESSING) {
+        return;
+    }
+    lv_indev_t *indev = lv_indev_get_act();
+    if (!indev) {
+        return;
+    }
+    lv_point_t p;
+    lv_indev_get_point(indev, &p);
+    if (code == LV_EVENT_PRESSED) {
+        s_dialog_dragging = true;
+        s_dialog_drag_took = false;
+        s_dialog_drag_yielded = false;
+        s_dialog_drag_mode = 0;
+        s_dialog_drag_y = p.y;
+        s_dialog_last_y = p.y;
+        s_dialog_page_acc = 0;
+        muse_gesture_press(&s_dialog_guess, p.x, p.y);
+        return;
+    }
+    if (!s_dialog_dragging || s_dialog_drag_yielded) {
+        return;
+    }
+    lv_obj_t *lbl = s_answer >= 0 ? s_reply_lbl : s_caption_lbl;
+    if (!lbl || !s_dialog_text) {
+        return;
+    }
+    if (!s_dialog_drag_took) {
+        /* Take over only on a locked vertical from the intent
+         * guesser (14 px of travel, a 3:2 lead — the old rule took
+         * over at 8 px and a bare 1:1 angle, and fired on drags that
+         * were really page swipes starting on the band). A locked
+         * horizontal yields the drag for good: it is the tileview's
+         * page swipe, and the swipe gate has opened for it. */
+        muse_axis_t axis = muse_gesture_move(&s_dialog_guess, p.x, p.y);
+        if (axis == MUSE_AXIS_HOR) {
+            s_dialog_drag_yielded = true;
+            return;
+        }
+        if (axis != MUSE_AXIS_VER) {
+            return;
+        }
+        int overflow = lv_obj_get_height(lbl) - lv_obj_get_height(s_dialog_text);
+        if (overflow > 0) {
+            s_dialog_drag_mode = 1;
+            s_dialog_drag_base = -lv_obj_get_y(lbl);
+            s_dialog_manual = s_dialog_drag_base;
+            s_page_view = -1;   /* the pixel drag supersedes page hold */
+            dialog_page_indicator();
+        } else if (s_page_count >= 2) {
+            s_dialog_drag_mode = 2;
+            if (s_page_view < 0) {
+                s_page_view = s_page_count - 1;   /* start from the live page */
+            }
+            dialog_page_indicator();   /* the visible "it took over" */
+        } else {
+            return;   /* one short page: nothing to move */
+        }
+        s_dialog_drag_took = true;
+        s_dialog_last_y = p.y;
+        return;
+    }
+    if (s_dialog_drag_mode == 1) {
+        int overflow = lv_obj_get_height(lbl) - lv_obj_get_height(s_dialog_text);
+        if (overflow < 0) {
+            overflow = 0;
+        }
+        int off = s_dialog_drag_base + (int)(s_dialog_drag_y - p.y);
+        s_dialog_manual = off < 0 ? 0 : (off > overflow ? overflow : off);
+    } else if (s_dialog_drag_mode == 2) {
+        /* Finger up (p.y shrinking) advances a page, finger down goes
+         * back; every DIALOG_PAGE_STEP px of travel flips once. */
+        s_dialog_page_acc += (int)(s_dialog_last_y - p.y);
+        s_dialog_last_y = p.y;
+        bool flipped = false;
+        while (s_dialog_page_acc >= DIALOG_PAGE_STEP) {
+            if (s_page_view < s_page_count - 1) {
+                s_page_view++;
+                flipped = true;
+            }
+            s_dialog_page_acc -= DIALOG_PAGE_STEP;
+        }
+        while (s_dialog_page_acc <= -DIALOG_PAGE_STEP) {
+            if (s_page_view > 0) {
+                s_page_view--;
+                flipped = true;
+            }
+            s_dialog_page_acc += DIALOG_PAGE_STEP;
+        }
+        if (flipped) {
+            dialog_page_render();
+        }
+    }
+}
 static int s_big_y;             /* Muse's centre at full size */
 static int s_muse_y;            /* and now */
 static bool s_muse_up;          /* long layout: up out of the reply's way */
@@ -403,28 +719,24 @@ static const char *const MODE_NAMES[MUSE_MODE_COUNT] = {
 };
 
 /*
- * Muse reaches LVGL as an image whose pixels are made on demand: a decoder
- * scales the 64 px grid up one strip of rows at a time, so the full-size frame
- * never sits in RAM and LVGL never runs its (slow) image transform.
+ * The character itself is the frame library's image (muse_frames.c);
+ * under it sits this canvas: a plain black backing the size of the
+ * character, which carries the layout (Muse's size and place), the
+ * face tap target, and the levelup fade's landing. It is fed by a
+ * decoder that hands LVGL black strips on demand, so no full-size
+ * backing frame ever sits in RAM.
  *
- * LVGL splits each refresh into a tile per draw unit and draws them at once,
- * each with its own open decoder, so each one takes its own strip: with one
- * shared strip, a tile blended rows the other had just scaled into it.
+ * LVGL splits each refresh into a tile per draw unit and draws them
+ * at once, each with its own open decoder, so each one takes its own
+ * strip: with one shared strip, a tile blended rows the other had
+ * just written into it.
  */
 #define STRIP_ROWS 16
 #define STRIPS LV_DRAW_SW_DRAW_UNIT_CNT
 
-#define MUSE_PIXEL_MAX_PX 512   /* muse_pixel_set_size's cap */
-#define DIRTY_RECTS_MAX 8       /* with the meter and labels, well inside LVGL's 32 areas */
-#define DIRTY_MERGE_PX 2048     /* pixels that cost about one walk of the widget tree */
-
 static lv_image_dsc_t s_muse_src;
 static lv_draw_buf_t *s_strips[STRIPS];
 static bool s_strip_busy[STRIPS];
-static bool s_pixel_blank;   /* minimal-face + embedded still: never render the pixel face */
-static uint16_t *s_cells;       /* each cell's colour as last invalidated */
-static uint16_t *s_cell_row;    /* one screen row of Muse */
-static bool s_cells_valid;
 
 static lv_result_t muse_dec_info(lv_image_decoder_t *dec, lv_image_decoder_dsc_t *dsc, lv_image_header_t *header)
 {
@@ -464,15 +776,7 @@ static lv_result_t muse_dec_get_area(lv_image_decoder_t *dec, lv_image_decoder_d
     if (!buf) {
         return LV_RESULT_INVALID;
     }
-    if (s_pixel_blank) {
-        /* The frame face owns the character on this board, from the
-         * embedded boot still on (muse_frames.c): the pixel face is
-         * disconnected and the canvas stays a plain black backing —
-         * what the levelup fade lands on — instead of the old face. */
-        memset(buf->data, 0, (size_t)buf->header.stride * (size_t)(y2 - y1 + 1));
-    } else {
-        muse_pixel_scale((uint16_t *)buf->data, buf->header.stride / sizeof(uint16_t), full->x1, full->x2, y1, y2);
-    }
+    memset(buf->data, 0, (size_t)buf->header.stride * (size_t)(y2 - y1 + 1));   /* plain black backing */
     area->x1 = full->x1;
     area->x2 = full->x2;
     area->y1 = y1;
@@ -499,9 +803,6 @@ static void muse_image_init(void)
     s_muse_src.header.h = s_canvas_px;
     s_muse_src.header.stride = s_canvas_px * sizeof(uint16_t);
     s_muse_src.data = (const uint8_t *)&s_muse_src;   /* LVGL skips sources without data */
-    muse_pixel_set_size(s_canvas_px);
-    /* s_pixel_blank is decided in build_screen(), after the frame
-     * face has had its say (see muse_frames_attach there). */
 
     for (int i = 0; i < STRIPS; i++) {
         s_strips[i] = lv_draw_buf_create(s_canvas_px, STRIP_ROWS, LV_COLOR_FORMAT_RGB565, LV_STRIDE_AUTO);
@@ -514,95 +815,6 @@ static void muse_image_init(void)
     lv_image_decoder_set_get_area_cb(dec, muse_dec_get_area);
     lv_image_decoder_set_close_cb(dec, muse_dec_close);
     dec->name = "muse";
-
-    s_cells = heap_caps_malloc(MUSE_PX_W * MUSE_PX_H * sizeof(uint16_t), MUSE_BIG_CAPS);
-    s_cell_row = heap_caps_malloc(MUSE_PIXEL_MAX_PX * sizeof(uint16_t), MUSE_BIG_CAPS);
-    if (!s_cells || !s_cell_row) {
-        free(s_cells);
-        free(s_cell_row);
-        s_cells = s_cell_row = NULL;   /* redraw all of Muse every frame */
-    }
-}
-
-/*
- * Most frames change only a few of Muse's cells, so only those are redrawn.
- * Each frame reads back one screen pixel of every cell (its first, which the
- * faint grid never dims) and compares it with the last frame's. A row's
- * changed cells make one span, and neighbouring spans merge while the pixels
- * drawn for nothing cost less than LVGL's walk of the widget tree for one more
- * area.
- */
-static int32_t cell_px(int cell, int size)
-{
-    return (cell * size + MUSE_PX_W - 1) / MUSE_PX_W;   /* a cell's first screen pixel */
-}
-
-static int32_t rect_cells(const lv_area_t *r)
-{
-    return lv_area_get_width(r) * lv_area_get_height(r);
-}
-
-static void invalidate_muse(void)
-{
-    if (!s_cells) {
-        lv_obj_invalidate(s_canvas);
-        return;
-    }
-    int size = (int)s_muse_src.header.w;
-    lv_area_t r[MUSE_PX_H];   /* in cells */
-    int n = 0;
-    for (int cy = 0; cy < MUSE_PX_H; cy++) {
-        int32_t y = cell_px(cy, size);
-        muse_pixel_scale(s_cell_row, size, 0, size - 1, y, y);
-        uint16_t *last = &s_cells[cy * MUSE_PX_W];
-        int x1 = -1, x2 = -1;
-        for (int cx = 0; cx < MUSE_PX_W; cx++) {
-            uint16_t c = s_cell_row[cell_px(cx, size)];
-            if (c != last[cx] || !s_cells_valid) {
-                last[cx] = c;
-                x1 = x1 < 0 ? cx : x1;
-                x2 = cx;
-            }
-        }
-        if (x2 >= 0) {
-            r[n++] = (lv_area_t){x1, cy, x2, cy};
-        }
-    }
-    s_cells_valid = true;
-
-    int64_t merge_cells = (int64_t)DIRTY_MERGE_PX * MUSE_PX_W * MUSE_PX_H / (size * size);
-    while (n > 1) {
-        int best = 0;
-        int32_t best_cost = INT32_MAX;
-        for (int i = 0; i + 1 < n; i++) {
-            lv_area_t j = {LV_MIN(r[i].x1, r[i + 1].x1), r[i].y1, LV_MAX(r[i].x2, r[i + 1].x2), r[i + 1].y2};
-            int32_t cost = rect_cells(&j) - rect_cells(&r[i]) - rect_cells(&r[i + 1]);
-            if (cost < best_cost) {
-                best = i;
-                best_cost = cost;
-            }
-        }
-        if (n <= DIRTY_RECTS_MAX && best_cost > merge_cells) {
-            break;
-        }
-        r[best].x1 = LV_MIN(r[best].x1, r[best + 1].x1);
-        r[best].x2 = LV_MAX(r[best].x2, r[best + 1].x2);
-        r[best].y2 = r[best + 1].y2;
-        memmove(&r[best + 1], &r[best + 2], (n - best - 2) * sizeof(r[0]));
-        n--;
-    }
-
-    lv_area_t at;
-    lv_obj_get_coords(s_canvas, &at);
-    for (int i = 0; i < n; i++) {
-        lv_area_t a = {
-            at.x1 + cell_px(r[i].x1, size),
-            at.y1 + cell_px(r[i].y1, size),
-            at.x1 + cell_px(r[i].x2 + 1, size) - 1,
-            at.y1 + cell_px(r[i].y2 + 1, size) - 1,
-        };
-        lv_obj_invalidate_area(s_canvas, &a);
-    }
 }
 
 static lv_obj_t *make_label(lv_obj_t *parent, const lv_font_t *font, uint32_t color);
@@ -709,6 +921,33 @@ static void build_button_icons(lv_obj_t *face)
     lv_obj_align(s_aux_icon, a->align, a->x, a->y);
 }
 
+/* The quick tile's speaker toggle (Hugh, 2026-11-24): a pill on the
+ * volume card's header, one tap to mute or unmute. It drives the one
+ * persisted speaker setting the Sound page's switch and the face's
+ * hold-to-mute also drive — muting never touches the saved volume,
+ * so unmuting restores the level exactly. The pill paints the state
+ * it is in: blue with a speaker glyph while sound is on, dark with
+ * the mute glyph while off. */
+static void quick_spk_paint(void)
+{
+    if (!s_qset_spk_btn) return;
+    bool on = muse_settings_speaker_on();
+    s_qset_shown_spk = on ? 1 : 0;
+    lv_obj_set_style_bg_color(s_qset_spk_btn, lv_color_hex(on ? 0x0a84ff : 0x2c2c2e), 0);
+    lv_label_set_text(s_qset_spk_icon, on ? LV_SYMBOL_VOLUME_MAX : LV_SYMBOL_MUTE);
+    lv_obj_set_style_text_color(s_qset_spk_icon, lv_color_hex(on ? 0xffffff : 0xaeaeb2), 0);
+    lv_label_set_text(s_qset_spk_txt, on ? (ui_lang_zh() ? "声音开" : "Sound on")
+                                         : (ui_lang_zh() ? "静音" : "Muted"));
+    lv_obj_set_style_text_color(s_qset_spk_txt, lv_color_hex(on ? 0xffffff : 0xaeaeb2), 0);
+}
+
+static void on_quickset_speaker(lv_event_t *e)
+{
+    (void)e;
+    muse_settings_set_speaker_on(!muse_settings_speaker_on());
+    quick_spk_paint();
+}
+
 /* Keep the quick settings tile in sync while it sits next to the face: the mode
  * can also change on the Sound page, and the volume with it. Driven from
  * the same 250 ms chrome tick that refreshes the settings pages; the
@@ -770,6 +1009,14 @@ static void quickset_refresh(void)
             s_qset_syncing = false;
         }
     }
+    /* The speaker toggle follows its setting the same way (the Sound
+     * page's switch and the face's hold-to-mute also drive it). */
+    if (s_qset_spk_btn) {
+        int on = muse_settings_speaker_on() ? 1 : 0;
+        if (on != s_qset_shown_spk) {
+            quick_spk_paint();
+        }
+    }
 }
 
 static void on_quickset_mode(lv_event_t *e)
@@ -778,8 +1025,9 @@ static void on_quickset_mode(lv_event_t *e)
     muse_settings_set_gadget_mode(mode);
     quickset_refresh();
     if (mode == MUSE_GADGET_MODE_MEETING && s_tv) {
-        /* Recording starts at once: go back to the face that shows it
-         * (the retired tap-face card hid itself for the same reason). */
+        /* Back to the face at once: the meeting flow's ASK prompt
+         * lives on its dialog band (the dialog tick's mode watcher
+         * does the same for the other paths into meeting mode). */
         lv_tileview_set_tile(s_tv, s_face, LV_ANIM_ON);
     }
 }
@@ -804,6 +1052,14 @@ static void on_quickset_volume_done(lv_event_t *e)
     int v = lv_slider_get_value(lv_event_get_target(e));
     muse_settings_set_volume(v);
     s_qset_shown_vol = v;
+    /* The Sound page's slider chirps on release so the new level is
+     * heard at once; the quick tile's never did (Hugh, 2026-11-24).
+     * Same call, gated the same way he asked: while the speaker is
+     * off the release stays silent — the level is still saved, and
+     * unmuting restores it, volume and mute being separate settings. */
+    if (muse_settings_speaker_on()) {
+        muse_voice_request_chirp();
+    }
 }
 
 static void on_quickset_bright(lv_event_t *e)
@@ -1135,7 +1391,6 @@ static void set_canvas_px(int px)
     s_muse_src.header.w = px;
     s_muse_src.header.h = px;
     s_muse_src.header.stride = px * sizeof(uint16_t);
-    muse_pixel_set_size(px);
     lv_image_set_src(s_canvas, &s_muse_src);   /* picks up the new size */
 }
 
@@ -1293,11 +1548,11 @@ static void build_answer(lv_obj_t *face, int ring_in)
     int pitch = lv_font_get_line_height(font) + CAPTION_LINE_SPACE;
 
     answer_layout_t *l = &s_answers[ANSWER_HEARD];
-    int cell = s_canvas_px / MUSE_PX_W - 1;
+    int cell = s_canvas_px / MUSE_FACE_GRID - 1;
     cell = cell > MINI_CELL_PX ? cell : MINI_CELL_PX;
     l->font = font;
     l->scale = 1;
-    l->px = MUSE_PX_W * cell;
+    l->px = MUSE_FACE_GRID * cell;
     l->y = s_big_y;
     l->align = LV_TEXT_ALIGN_CENTER;
     int h = 3 * pitch - CAPTION_LINE_SPACE;
@@ -1321,7 +1576,7 @@ static void build_answer(lv_obj_t *face, int ring_in)
     cw = lv_font_get_glyph_width(l->font, 'M', ' ') * l->scale;
     pitch = (lv_font_get_line_height(l->font) + CAPTION_LINE_SPACE) * l->scale;
     int status_bottom = (muse_board->rim_controls ? 40 : muse_board->minimal_face ? STATUS_ROW_Y_MINIMAL : 20 + s_dy) + 16 - s_h / 2;
-    l->px = MUSE_PX_W * MINI_CELL_PX;
+    l->px = MUSE_FACE_GRID * MINI_CELL_PX;
     l->y = status_bottom + 2 + l->px / 2;   /* its sparkles clear of the status line */
     l->align = LV_TEXT_ALIGN_CENTER;
     art_bottom = l->y + l->px / 2 - ART_BLANK_ROWS * MINI_CELL_PX;
@@ -1434,6 +1689,52 @@ static void on_ring_draw(lv_event_t *e)
         }
     }
     layer->_clip_area = clip;
+}
+
+/* While the tiles slide, the screen-level ring dims a step so the eye
+ * reads one moving surface under a frame, not two circles disagreeing
+ * (Hugh, 2026-11-20). One persistent timer does the restore: it is
+ * created once (paused) when the ring is built, armed by the
+ * tileview's SCROLL_BEGIN, and polls lv_obj_is_scrolling() until the
+ * slide — snap animation included — truly stops, then restores full
+ * opacity and pauses itself. Arming at BEGIN rather than restoring
+ * after END is what keeps a lost END (input reset mid-scroll, Codex
+ * review 2026-11-20) from stranding the ring dim: the poll is already
+ * running and observes the idle state on its own. Only the tileview's
+ * own scroll counts: a child's own scrolling (the quick tile's
+ * column, a settings list) bubbles its events up through the
+ * tileview, so the target has to be the tileview itself. */
+#define RING_DIM_OPA LV_OPA_70
+static lv_timer_t *s_ring_dim_timer;
+
+static void ring_set_opa(uint8_t opa)
+{
+    if (!s_ring) {
+        return;
+    }
+    lv_obj_set_style_arc_opa(s_ring, opa, LV_PART_MAIN);
+    lv_obj_set_style_arc_opa(s_ring, opa, LV_PART_INDICATOR);
+}
+
+static void ring_dim_cb(lv_timer_t *t)
+{
+    if (s_tv && lv_obj_is_scrolling(s_tv)) {
+        return;
+    }
+    ring_set_opa(LV_OPA_COVER);
+    lv_timer_pause(t);
+}
+
+static void on_tv_scroll_ring(lv_event_t *e)
+{
+    if (lv_event_get_target(e) != s_tv) {
+        return;
+    }
+    if (!s_ring_dim_timer) {
+        return;   /* no timer, no restore guarantee: never dim */
+    }
+    ring_set_opa(RING_DIM_OPA);
+    lv_timer_resume(s_ring_dim_timer);
 }
 
 /* The long layout's caption font, for the pager (muse_chat_set_caption_px):
@@ -1596,8 +1897,12 @@ static void style_quick_slider(lv_obj_t *s)
     lv_obj_set_style_shadow_width(s, 6, LV_PART_KNOB);
     lv_obj_set_style_shadow_opa(s, LV_OPA_30, LV_PART_KNOB);
     lv_obj_set_style_shadow_ofs_y(s, 1, LV_PART_KNOB);
-    /* Keep the hit area taller than the thin track. */
-    lv_obj_set_ext_click_area(s, 19);
+    /* Keep the hit area taller than the thin track — most of the
+     * card's height, so a fingertip landing anywhere in the
+     * slider's band starts the drag on the slider itself (Hugh,
+     * 2026-11-22: the reported point of a wide finger on the small
+     * round screen lands where it lands). */
+    lv_obj_set_ext_click_area(s, 30);
 }
 
 /* Seven tick dots under a slider track, as on Apple's sliders. */
@@ -1725,6 +2030,15 @@ static lv_obj_t *quick_slider_card(lv_obj_t *col, const char *label, bool bright
     lv_obj_set_style_bg_color(card, lv_color_hex(0x1c1c1e), 0);
     lv_obj_set_style_radius(card, 16, 0);
     lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+    /* The card is a control zone: a horizontal drag that starts on
+     * it (the label strip, the tick row — anywhere the slider's own
+     * hit area doesn't reach) must not chain past it into the
+     * tileview and flip the page (Hugh, 2026-11-22: shrinking the
+     * volume kept landing him back on the face). The slider itself
+     * already drops the horizontal chain; this extends the same
+     * ownership to the whole card. Vertical chaining stays: the
+     * tile's own column scroll is a vertical drag's business. */
+    lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLL_CHAIN_HOR);
 
     lv_obj_t *lab = make_label(card, ui_font_cjk(muse_lang_montserrat(&lv_font_montserrat_14)), 0xaeaeb2);
     lv_label_set_text(lab, label);
@@ -1774,7 +2088,8 @@ static void build_quick_tile(lv_obj_t *tile)
         lv_label_set_text(title, ui_lang_zh() ? "快速设置" : "Quick settings");
 
         static const uint32_t mode_tile_colors[MUSE_GADGET_MODE_COUNT] = { 0x30d158, 0x0a84ff, 0xff375f };
-        for (int i = 0; i < MUSE_GADGET_MODE_COUNT; i++) {
+        for (int k = 0; k < SELECTABLE_MODE_COUNT; k++) {
+            int i = SELECTABLE_MODES[k];
             lv_obj_t *row = lv_obj_create(col);
             lv_obj_remove_style_all(row);
             lv_obj_set_size(row, lv_pct(100), 64);
@@ -1820,6 +2135,26 @@ static void build_quick_tile(lv_obj_t *tile)
         lv_obj_add_event_cb(s_qset_vol_sl, on_quickset_volume_done, LV_EVENT_RELEASED, NULL);
         lv_obj_add_event_cb(s_qset_vol_sl, on_quickset_volume_done, LV_EVENT_PRESS_LOST, NULL);
 
+        /* The speaker toggle pill rides the volume card's header,
+         * clear of the slider row below it (Hugh, 2026-11-24). */
+        lv_obj_t *vol_card = lv_obj_get_parent(s_qset_vol_sl);
+        s_qset_spk_btn = lv_obj_create(vol_card);
+        lv_obj_remove_style_all(s_qset_spk_btn);
+        lv_obj_set_size(s_qset_spk_btn, 96, 30);
+        lv_obj_align(s_qset_spk_btn, LV_ALIGN_TOP_RIGHT, -14, 8);
+        lv_obj_set_style_bg_opa(s_qset_spk_btn, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(s_qset_spk_btn, 15, 0);
+        lv_obj_set_flex_flow(s_qset_spk_btn, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(s_qset_spk_btn, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_column(s_qset_spk_btn, 5, 0);
+        lv_obj_remove_flag(s_qset_spk_btn, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(s_qset_spk_btn, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(s_qset_spk_btn, on_quickset_speaker, LV_EVENT_CLICKED, NULL);
+        s_qset_spk_icon = make_label(s_qset_spk_btn, &lv_font_montserrat_16, 0xffffff);
+        s_qset_spk_txt = make_label(s_qset_spk_btn, ui_font_cjk(muse_lang_montserrat(&lv_font_montserrat_14)), 0xffffff);
+        s_qset_shown_spk = -1;
+        quick_spk_paint();
+
         s_qset_bri_sl = quick_slider_card(col, ui_lang_zh() ? "亮度" : "Brightness", true);
         lv_slider_set_range(s_qset_bri_sl, 10, 100);
         lv_slider_set_value(s_qset_bri_sl, muse_settings_brightness(), LV_ANIM_OFF);
@@ -1828,8 +2163,8 @@ static void build_quick_tile(lv_obj_t *tile)
         lv_obj_add_event_cb(s_qset_bri_sl, on_quickset_bright_done, LV_EVENT_PRESS_LOST, NULL);
 
         lv_obj_t *keys = make_label(col, ui_font_cjk(muse_lang_montserrat(&lv_font_montserrat_14)), 0xaeaeb2);
-        lv_label_set_text(keys, ui_lang_zh() ? "顶键：按住说话，轻点通话"
-                                            : "Top key: hold to talk, tap to call");
+        lv_label_set_text(keys, ui_lang_zh() ? "顶键：按住说话"
+                                            : "Top key: hold to talk");
         lv_obj_t *spacer = lv_obj_create(col);
         lv_obj_remove_style_all(spacer);
         lv_obj_set_size(spacer, 1, 64);
@@ -1872,7 +2207,8 @@ static void build_quick_tile(lv_obj_t *tile)
         lv_obj_set_style_pad_column(track, 2, 0);
         lv_obj_remove_flag(track, LV_OBJ_FLAG_SCROLLABLE);
 
-        for (int i = 0; i < MUSE_GADGET_MODE_COUNT; i++) {
+        for (int k = 0; k < SELECTABLE_MODE_COUNT; k++) {
+            int i = SELECTABLE_MODES[k];
             lv_obj_t *seg = lv_button_create(track);
             lv_obj_remove_style_all(seg);
             lv_obj_set_flex_grow(seg, 1);
@@ -1895,7 +2231,8 @@ static void build_quick_tile(lv_obj_t *tile)
             s_qset_segment_labels[i] = name;
         }
     } else {
-        for (int i = 0; i < MUSE_GADGET_MODE_COUNT; i++) {
+        for (int k = 0; k < SELECTABLE_MODE_COUNT; k++) {
+            int i = SELECTABLE_MODES[k];
             lv_obj_t *row = lv_obj_create(col);
             lv_obj_remove_style_all(row);
             lv_obj_set_size(row, lv_pct(100), 48);
@@ -1921,6 +2258,9 @@ static void build_quick_tile(lv_obj_t *tile)
     lv_obj_set_style_bg_color(vol_row, lv_color_hex(0x1c1c1e), 0);
     lv_obj_set_style_bg_opa(vol_row, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(vol_row, 12, 0);
+    /* Same ownership as the minimal face's slider cards: a volume
+     * drag starting on the row must not chain into a page flip. */
+    lv_obj_remove_flag(vol_row, LV_OBJ_FLAG_SCROLL_CHAIN_HOR);
     lv_obj_set_flex_flow(vol_row, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(vol_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_hor(vol_row, 14, 0);
@@ -1960,8 +2300,8 @@ static void build_quick_tile(lv_obj_t *tile)
          * comma for the separator: the middle dot is in neither the
          * Latin face nor the CJK subset, so it drew as a tofu box. */
         lv_obj_t *keys = make_label(col, ui_font_cjk(muse_lang_montserrat(&lv_font_montserrat_14)), 0xaeaeb2);
-        lv_label_set_text(keys, ui_lang_zh() ? "顶键：按住说话，轻点通话"
-                                            : "Top key: hold to talk, tap to call");
+        lv_label_set_text(keys, ui_lang_zh() ? "顶键：按住说话"
+                                            : "Top key: hold to talk");
     }
 
     s_qset_shown_mode = s_qset_shown_vol = -1;   /* first refresh paints the current settings */
@@ -2027,6 +2367,9 @@ static void build_screen(void)
         s_settings = lv_tileview_add_tile(s_tv, 2, 0, LV_DIR_LEFT);
         lv_tileview_set_tile(s_tv, s_face, LV_ANIM_OFF);   /* the face is home */
         lv_obj_add_event_cb(s_tv, tile_changed_cb, LV_EVENT_VALUE_CHANGED, NULL);
+        if (muse_board->minimal_face) {
+            lv_obj_add_event_cb(s_tv, on_tv_scroll_ring, LV_EVENT_SCROLL_BEGIN, NULL);
+        }
         face = s_face;
         build_quick_tile(s_quick_tile);
     }
@@ -2047,7 +2390,18 @@ static void build_screen(void)
          * unmoving. The battery arc and the status row below join it
          * there. The pairing card lives on the top layer, above the
          * screen, so it still covers the chrome. */
-        int d = (s_w < s_h ? s_w : s_h) - 8;
+        /* On the minimal-face board the ring is the screen's frame, so
+         * it hugs the panel's physical edge. lv_draw_arc puts the
+         * stroke's outer edge at radius size/2 about the object's
+         * centre, and the 466 px panel's circle has radius 233: the
+         * old size (466-8) centred the ring at (233,233) with its
+         * outer edge at radius 229 — a 3-4 px dark seam inside the
+         * bezel that a page sliding beneath the fixed ring made
+         * obvious (Hugh, 2026-11-20). Size panel-2 puts the outer
+         * edge at 232, at most a pixel inside the edge, so the ring
+         * reads as the bezel itself. Other boards keep the inset
+         * ring they have always had. */
+        int d = (s_w < s_h ? s_w : s_h) - (muse_board->minimal_face ? 2 : 8);
         s_ring = lv_arc_create(muse_board->minimal_face && s_tv ? scr : face);
         lv_obj_set_size(s_ring, d, d);
         lv_obj_center(s_ring);
@@ -2062,6 +2416,15 @@ static void build_screen(void)
         lv_obj_set_style_arc_width(s_ring, 6, LV_PART_INDICATOR);
         lv_obj_set_style_arc_rounded(s_ring, false, LV_PART_INDICATOR);
         lv_obj_add_event_cb(s_ring, on_ring_draw, LV_EVENT_DRAW_MAIN | LV_EVENT_PREPROCESS, NULL);
+        if (muse_board->minimal_face && s_tv) {
+            /* The dim-while-sliding restore poll (on_tv_scroll_ring);
+             * created once, starts paused. If this fails the dim
+             * simply never engages. */
+            s_ring_dim_timer = lv_timer_create(ring_dim_cb, 60, NULL);
+            if (s_ring_dim_timer) {
+                lv_timer_pause(s_ring_dim_timer);
+            }
+        }
     }
 
     /*
@@ -2087,7 +2450,7 @@ static void build_screen(void)
     int cap_top = cap_bottom - cap_h;
     int meter_y = cap_top - 6 - METER_SEG_PX / 2;
     int art_bottom = meter_y - METER_SEG_PX / 2 - 4;
-    s_big_y = s_small ? 0 : art_bottom - (s_canvas_px / 2 - ART_BLANK_ROWS * (s_canvas_px / MUSE_PX_W));
+    s_big_y = s_small ? 0 : art_bottom - (s_canvas_px / 2 - ART_BLANK_ROWS * (s_canvas_px / MUSE_FACE_GRID));
 #if CONFIG_MUSE_BOARD_SPOTPEAR_ESP32_AI_128
     /* The 128 px avatar ends at y=159; Japanese captions start at y=164. */
     s_big_y = -25;
@@ -2108,19 +2471,9 @@ static void build_screen(void)
      * icons and labels are created after this, so they stay on top.
      * With an embedded boot still decoded, the still is up from the
      * first refresh and is the fallback everywhere the library is
-     * unavailable; without one, the image shows nothing until its
-     * player has frames and the pixel face remains the fallback, as
-     * before. */
+     * unavailable; without one, the widget stays hidden over the
+     * black backing until its player has frames. */
     muse_frames_attach(face);
-    /* The pixel canvas's fate follows the same signal the frame
-     * player falls back on — the boot still's decode outcome, asked
-     * only now that attach has run: still up, and the old face is
-     * disconnected for good (the decoder blanks it, see
-     * muse_dec_get_area); still missing or undecodable, and the
-     * pixel face stays alive underneath as the real fallback. The
-     * decoder only runs at refresh time, after build_screen() is
-     * done, so setting the flag here is early enough. */
-    s_pixel_blank = muse_board->minimal_face && muse_frames_boot_still_up();
     if (s_ring) {
         /* The canvas's black corners reach the bezel; keep the ring on top. */
         lv_obj_move_foreground(s_ring);
@@ -2254,7 +2607,7 @@ static void build_screen(void)
              * label's width in pixels as the label measures it: a line never
              * wraps again on screen, and every page fits. */
             const lv_font_t *font = &lv_font_montserrat_16;
-            int top = LONG_MUSE_TOP + s_canvas_px - ART_BLANK_ROWS * (s_canvas_px / MUSE_PX_W) + 14;
+            int top = LONG_MUSE_TOP + s_canvas_px - ART_BLANK_ROWS * (s_canvas_px / MUSE_FACE_GRID) + 14;
             int pitch = lv_font_get_line_height(font) + LONG_LINE_SPACE;
             int lines = (s_h - LONG_HINTS_H - top + LONG_LINE_SPACE) / pitch;
             if (lines < 1) {
@@ -2310,7 +2663,12 @@ static void build_screen(void)
         lv_obj_set_style_bg_opa(s_dialog, LV_OPA_80, 0);
         lv_obj_set_style_radius(s_dialog, 12, 0);
         lv_obj_remove_flag(s_dialog, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_remove_flag(s_dialog, LV_OBJ_FLAG_CLICKABLE);
+        /* Clickable after all (Hugh, 2026-11-22, reversing the
+         * hands-off rule above): a vertical drag on the band pages
+         * its text by hand — see on_dialog_press. Sideways drags
+         * still reach the tileview: the band is not scrollable, so
+         * the drag chains past it. */
+        lv_obj_add_event_cb(s_dialog, on_dialog_press, LV_EVENT_ALL, NULL);
         lv_obj_add_flag(s_dialog, LV_OBJ_FLAG_HIDDEN);
         s_dialog_text = lv_obj_create(s_dialog);
         lv_obj_remove_style_all(s_dialog_text);
@@ -2320,6 +2678,41 @@ static void build_screen(void)
         lv_obj_align(s_dialog_text, LV_ALIGN_TOP_MID, 0, DIALOG_TEXT_DY);
         lv_obj_remove_flag(s_dialog_text, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_remove_flag(s_dialog_text, LV_OBJ_FLAG_CLICKABLE);
+        /* Page indicator for manual paging (on_dialog_press): the
+         * visible proof a drag took the text over. */
+        s_dialog_page_lbl = lv_label_create(s_dialog);
+        lv_obj_set_style_text_font(s_dialog_page_lbl, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(s_dialog_page_lbl, lv_color_hex(COLOR_DIM), 0);
+        lv_obj_align(s_dialog_page_lbl, LV_ALIGN_TOP_RIGHT, -12, 6);
+        lv_obj_remove_flag(s_dialog_page_lbl, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(s_dialog_page_lbl, LV_OBJ_FLAG_HIDDEN);
+        /* The meeting flow's button: a standalone pill below the
+         * text viewport, clear of the page dots at the screen's
+         * bottom edge (Hugh, 2026-11-22: hugging the band's bottom
+         * edge put it under the dots and the panel's arc cropped
+         * it). At band-relative 76 it spans rows 398..438 of the
+         * panel: the text viewport ends at 396, the dots start at
+         * 444, and the circle's chord at 438 is still ~221 px wide
+         * — the whole 204 px button sits inside the glass, ring
+         * included. Hidden unless the meeting flow is up —
+         * meeting_band_update drives it. */
+        s_meet_btn = lv_button_create(s_dialog);
+        lv_obj_remove_style_all(s_meet_btn);
+        lv_obj_set_size(s_meet_btn, 204, 40);
+        lv_obj_align(s_meet_btn, LV_ALIGN_TOP_MID, 0, 76);
+        lv_obj_set_style_radius(s_meet_btn, 20, 0);
+        lv_obj_set_style_bg_color(s_meet_btn, lv_color_hex(0x0a84ff), 0);
+        lv_obj_set_style_bg_opa(s_meet_btn, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(s_meet_btn, lv_color_hex(0x409cff), LV_STATE_PRESSED);
+        lv_obj_set_style_bg_opa(s_meet_btn, LV_OPA_COVER, LV_STATE_PRESSED);
+        lv_obj_remove_flag(s_meet_btn, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_event_cb(s_meet_btn, on_meet_btn, LV_EVENT_CLICKED, NULL);
+        lv_obj_add_flag(s_meet_btn, LV_OBJ_FLAG_HIDDEN);
+        s_meet_btn_lbl = lv_label_create(s_meet_btn);
+        lv_obj_set_style_text_font(s_meet_btn_lbl,
+                                   ui_font_cjk(muse_lang_montserrat(&lv_font_montserrat_16)), 0);
+        lv_obj_set_style_text_color(s_meet_btn_lbl, lv_color_hex(0xffffff), 0);
+        lv_obj_center(s_meet_btn_lbl);
     }
     /* Fixed height: a longer caption ends in dots rather than growing into the ring. */
     lv_obj_set_size(s_caption_lbl, CAPTION_W, cap_h);
@@ -2332,17 +2725,35 @@ static void build_screen(void)
         lv_obj_align(s_caption_lbl, LV_ALIGN_TOP_MID, 0, 0);
     }
 
-    /* Chunky level meter. */
+    /* Chunky level meter. On the minimal face the caption rides in the
+     * dialog band, whose text viewport starts higher than the full
+     * layout's caption band: a meter placed from cap_top lands on the
+     * caption's first line (Hugh's photo, 2026-11-22). There it sits
+     * inside the band instead, below the text viewport — clear of the
+     * caption above and of the page dots at the screen's bottom edge. */
     int span = METER_SEGS * (METER_SEG_PX + METER_GAP_PX) - METER_GAP_PX;
+    int dialog_meter_top = -1;
+    if (s_dialog) {
+        dialog_meter_top = DIALOG_TOP + DIALOG_TEXT_DY
+            + 2 * (lv_font_get_line_height(caption_font()) + CAPTION_LINE_SPACE)
+            - CAPTION_LINE_SPACE + 8;
+    }
     for (int i = 0; i < METER_SEGS; i++) {
         lv_obj_t *seg = lv_obj_create(face);
         lv_obj_remove_style_all(seg);
         lv_obj_remove_flag(seg, LV_OBJ_FLAG_SCROLLABLE);
+        /* Decorative: a press starting on a segment must reach the
+         * dialog band under it (its paging drag), not die here. */
+        lv_obj_remove_flag(seg, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_set_size(seg, METER_SEG_PX, METER_SEG_PX);
         lv_obj_set_style_bg_opa(seg, LV_OPA_COVER, 0);
         lv_obj_set_style_bg_color(seg, lv_color_hex(COLOR_METER_OFF), 0);
         int x = -span / 2 + i * (METER_SEG_PX + METER_GAP_PX) + METER_SEG_PX / 2;
-        lv_obj_align(seg, LV_ALIGN_CENTER, x, meter_y);
+        if (dialog_meter_top >= 0) {
+            lv_obj_align(seg, LV_ALIGN_TOP_MID, x, dialog_meter_top);
+        } else {
+            lv_obj_align(seg, LV_ALIGN_CENTER, x, meter_y);
+        }
         s_meter[i] = seg;
     }
 
@@ -2491,7 +2902,7 @@ static void build_overlays(void)
          * whose text comes and goes with replies and must not fight it.
          * boot_hint_tick() shows it once and retires it. */
         s_boot_hint = make_label(scr, ui_font_cjk(muse_lang_montserrat(&lv_font_montserrat_14)), COLOR_DIM);
-        lv_label_set_text(s_boot_hint, ui_lang_zh() ? "顶键：按住说话 · 轻点通话" : "Top key: hold to talk · tap to call");
+        lv_label_set_text(s_boot_hint, ui_lang_zh() ? "顶键：按住说话" : "Top key: hold to talk");
         lv_obj_align(s_boot_hint, LV_ALIGN_BOTTOM_MID, 0, -34);
         lv_obj_add_flag(s_boot_hint, LV_OBJ_FLAG_HIDDEN);
     }
@@ -2583,6 +2994,8 @@ static void build_overlays(void)
 
     if (s_indev) {
         lv_indev_add_event_cb(s_indev, on_any_press, LV_EVENT_PRESSED, NULL);
+        lv_indev_add_event_cb(s_indev, on_swipe_guess_press, LV_EVENT_PRESSED, NULL);
+        lv_indev_add_event_cb(s_indev, on_swipe_guess_release, LV_EVENT_RELEASED, NULL);
     }
 }
 
@@ -2591,6 +3004,7 @@ static void apply_brightness(int pct)
     if (pct != s_brightness) {
         muse_board->set_brightness(pct);
         s_brightness = pct;
+        ESP_LOGI(TAG, "brightness %d%%", pct);   /* the panel's only writer, so the log is the whole story */
     }
 }
 
@@ -2629,6 +3043,22 @@ static bool update_sleep(void)
                 s_preview_brightness = -1;
             } else {
                 target = s_preview_brightness;
+            }
+        }
+        if (muse_state_standby()) {
+            /* Standby runs at the Sleep page's standby brightness —
+             * a percentage of the normal (the user's) brightness,
+             * 50% by default. Hugh settled the default on the real
+             * gadget (2026-11-23): at 50% standby read normal and
+             * legible, while 20% read as all black — nothing to see
+             * at all. The setting is read live here, so a slider move
+             * applies at the next standby entry with no restart.
+             * apply_brightness only writes on a change and logs every
+             * write, so the bench log shows the panel value step
+             * down and stay there. */
+            target = target * muse_settings_standby_brightness() / 100;
+            if (target < 1) {
+                target = 1;   /* a slice of the dimmest setting still shows the face */
             }
         }
         apply_brightness(target);
@@ -2881,12 +3311,6 @@ static void update_power(float now)
     }
 }
 
-/* An avatar without a working pose keeps THINKING's accent. */
-__attribute__((weak)) uint32_t muse_pixel_working_accent(void)
-{
-    return 0;
-}
-
 #if CONFIG_MUSE_SMALL_FULL_REPLY
 /* While Muse thinks or answers, the caption takes the screen and Muse steps
  * aside; otherwise it's the usual two-line band over the bottom of the face. */
@@ -2919,14 +3343,30 @@ static void set_full_reply(bool on)
 }
 #endif
 
+/* The mode accents the ring and the label wear. They were the
+ * pixel renderer's scheme colours; the colours stay, the renderer
+ * is gone (frame library only, Hugh 2026-11-23). */
+static uint32_t mode_accent(muse_mode_t mode)
+{
+    static const uint32_t ACCENTS[MUSE_MODE_COUNT] = {
+        [MUSE_MODE_BOOT] = 0xa9c0ff,      [MUSE_MODE_IDLE] = 0xa77dff,
+        [MUSE_MODE_LISTENING] = 0x5cb8ff, [MUSE_MODE_THINKING] = 0xe07bff,
+        [MUSE_MODE_SPEAKING] = 0x6ff0bf,  [MUSE_MODE_ERROR] = 0xff5c5c,
+        [MUSE_MODE_OFF] = 0x7c72d0,
+    };
+    return ACCENTS[mode < MUSE_MODE_COUNT ? mode : MUSE_MODE_IDLE];
+}
+
+#define WORKING_ACCENT 0xffb54d   /* the working pose's warm scheme */
+
 static void update_status(muse_mode_t mode, float now)
 {
-    uint32_t accent = muse_pixel_accent(mode);
-    const char *name = mode == MUSE_MODE_IDLE ? s_idle_name : MODE_NAMES[mode];
+    uint32_t accent = mode_accent(mode);
+    const char *name = mode == MUSE_MODE_IDLE ? s_idle_name
+                       : MODE_NAMES[mode < MUSE_MODE_COUNT ? mode : MUSE_MODE_IDLE];
     if (mode == MUSE_MODE_THINKING && muse_voice_call_view() == MUSE_VOICE_VIEW_WORKING) {
         name = "WORKING";
-        uint32_t working = muse_pixel_working_accent();
-        if (working) accent = working;   /* the ring and label match the working avatar */
+        accent = WORKING_ACCENT;   /* the ring and label match the working face */
     }
 #if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH && CONFIG_MUSE_REALTIME_VOICE
     const char *call_name = muse_voice_call_label();
@@ -3085,6 +3525,15 @@ static void update_status(muse_mode_t mode, float now)
         set_answer(answer);
         fresh = true;   /* the caption moves between labels */
     }
+    if (fresh && s_dialog) {
+        /* Feed the manual-paging history; while a drag holds a page,
+         * the held page is what renders — the new page only appends
+         * (see on_dialog_press). */
+        dialog_pages_note(caption);
+        if (s_page_view >= 0 && s_page_view < s_page_count) {
+            shown = s_page_hist[s_page_view];
+        }
+    }
     if (fresh) {
         lv_obj_t *lbl = answer >= 0 ? s_reply_lbl : s_caption_lbl;
         if (answer >= 0) lv_obj_set_style_text_font(lbl, s_answers[answer].font, 0);
@@ -3164,8 +3613,35 @@ static void update_status(muse_mode_t mode, float now)
                         ? (elapsed - DIALOG_HOLD_MS) / DIALOG_STEP_MS : 0;
         if (overflow < 0) overflow = 0;
         if (offset > (uint32_t)overflow) offset = overflow;
+        if (s_dialog_manual >= 0) {
+            /* The user's drag holds the text (on_dialog_press):
+             * keep their place instead of the timed scroll. */
+            offset = s_dialog_manual < overflow
+                   ? (uint32_t)s_dialog_manual : (uint32_t)overflow;
+        }
+        if (s_page_view >= 0) {
+            offset = 0;   /* a held page is exactly one page: no scroll */
+        }
         lv_obj_set_y(lbl, -(int)offset);   /* stop at the last view until text changes */
+    } else if (s_dialog) {
+        s_dialog_manual = -1;   /* band gone: the next text auto-scrolls again */
+        s_page_view = -1;       /* and the page hold ends with the showing */
+        s_page_count = 0;
+        dialog_page_indicator();
     }
+    /* Entering meeting mode lands back on the face (Hugh's flow,
+     * 2026-11-22): whichever path set the mode — quick tile, the
+     * settings page, the console — the ASK prompt lives on the
+     * face's dialog band. */
+    static int s_gmode_seen = -1;
+    int gmode_now = muse_settings_gadget_mode();
+    if (gmode_now != s_gmode_seen) {
+        if (gmode_now == MUSE_GADGET_MODE_MEETING && s_tv && s_face) {
+            lv_tileview_set_tile(s_tv, s_face, LV_ANIM_OFF);
+        }
+        s_gmode_seen = gmode_now;
+    }
+    meeting_band_update(caption);
     update_power(now);
 }
 
@@ -3175,6 +3651,14 @@ static volatile int s_bench_page = -1;
 void muse_ui_bench_page(bool settings)
 {
     s_bench_page = settings ? 1 : 0;   /* applied in the LVGL task */
+}
+void muse_ui_bench_band(void)
+{
+    s_bench_band = true;   /* serviced in the LVGL task */
+}
+void muse_ui_bench_page_probe(void)
+{
+    s_bench_page_probe = true;   /* serviced in the LVGL task */
 }
 #endif
 
@@ -3252,6 +3736,72 @@ static void boot_hint_tick(muse_mode_t mode, float now)
     }
 }
 
+/* Charging-and-upright standby (Hugh, 2026-11-22): the input task
+ * publishes muse_state_standby() when the idle timeout arrives on a
+ * plugged-in, upright gadget. The frame player then plays the
+ * Zzz sequence (the resolver's V_STANDBY: frames/standby — the
+ * lying-down sleeping picture Hugh picked, only the Z's moving)
+ * and update_sleep holds
+ * the brightness at the standby percentage of normal. Entry hides the band and
+ * the chrome — through chrome_off_face_apply, whose cache resets
+ * make the arc and the dot repaint themselves on exit — and snaps
+ * the tileview to the face if a settings tile was up; exit returns
+ * to the tile entry took over from (Hugh, 2026-11-24). The status
+ * ring stays: it is the screen's frame, on standby just as on every
+ * tile. Returns true while standby owns the tick. */
+static bool s_standby_shown;
+/* The tile that was up when standby engaged (Hugh, 2026-11-24):
+ * entry snaps to the face, but leaving standby returns to the page
+ * the user was on — settings, quick tile — instead of stranding
+ * them on the face. Remembered here, at the snap, for every entry
+ * path (natural, forced preview, wake-into-standby: all of them
+ * publish through muse_state_standby). */
+static lv_obj_t *s_standby_prev_tile;
+
+static bool standby_face_tick(muse_mode_t mode, float mode_t, float now)
+{
+    (void)mode;
+    (void)mode_t;
+    (void)now;
+    bool on = muse_state_standby();
+    if (on && !s_standby_shown) {
+        s_standby_shown = true;
+        s_standby_prev_tile = s_tv ? lv_tileview_get_tile_active(s_tv) : NULL;
+        if (s_tv && lv_obj_get_scroll_x(s_tv) != face_scroll_x()) {
+            muse_ui_show_face();
+        }
+        chrome_off_face_apply(true);
+        if (s_dialog) {
+            lv_obj_add_flag(s_dialog, LV_OBJ_FLAG_HIDDEN);
+        }
+        ESP_LOGI(TAG, "standby face: Zzz sequence, standby brightness %d%%",
+                 muse_settings_standby_brightness());
+    }
+    if (!s_standby_shown) {
+        return false;
+    }
+    if (!on) {
+        s_standby_shown = false;
+        if (s_tv && s_standby_prev_tile && s_standby_prev_tile != s_face
+            && lv_tileview_get_tile_active(s_tv) == s_face) {
+            /* Back to the page standby took over from. Only when the
+             * face is still up: if something else moved the tileview
+             * meanwhile (a flow that names its own tile), its choice
+             * stands. */
+            lv_tileview_set_tile(s_tv, s_standby_prev_tile, LV_ANIM_OFF);
+            ESP_LOGI(TAG, "standby exit: back to the page it took over from");
+        }
+        s_standby_prev_tile = NULL;
+        if (s_wifi_icon) {
+            lv_obj_remove_flag(s_wifi_icon, LV_OBJ_FLAG_HIDDEN);
+        }
+        /* The arc and the dot repaint themselves (their caches were
+         * reset on entry); the band belongs to the dialog tick. */
+        return false;
+    }
+    return true;
+}
+
 static void frame_tick(lv_timer_t *timer)
 {
 #if LV_USE_SNAPSHOT
@@ -3268,6 +3818,54 @@ static void frame_tick(lv_timer_t *timer)
     }
     (void)timer;
     image_sync();
+    /* The swipe guesser's move feed: indev callbacks never see
+     * PRESSING, so the axis lock is observed here, once a frame,
+     * while the finger is down. A release the callback missed (an
+     * indev reset mid-press) must not strand the gate shut. */
+    if (s_swipe_guess.down && s_indev) {
+        if (lv_indev_get_state(s_indev) == LV_INDEV_STATE_PRESSED) {
+            lv_point_t p;
+            lv_indev_get_point(s_indev, &p);
+            if (muse_gesture_move(&s_swipe_guess, p.x, p.y) == MUSE_AXIS_HOR) {
+                update_tileview_swipe();
+            }
+        } else {
+            muse_gesture_release(&s_swipe_guess);
+            update_tileview_swipe();
+        }
+    }
+    /* The settings sub-pages' drag-follow back swipe rides the
+     * same per-frame indev feed. */
+    muse_settings_ui_back_drag_tick();
+#if LV_USE_SNAPSHOT
+    /* Bench probes, serviced here at the top of the frame: the
+     * menu and the standby face both end frame_tick before
+     * update_status runs, and a probe that only answers on the
+     * bare face starves exactly when a bench run pokes the gadget
+     * (a poke opens the menu) or asks mid-standby (1123m diag:
+     * every >ui.page read timed out behind the menu). */
+    if (s_bench_band) {
+        /* Bench probe (1123i): the band's real state, printed from
+         * the LVGL task that owns the objects. */
+        s_bench_band = false;
+        printf("@band meet %d, dialog %s, caption \"%s\"\n",
+               muse_state_meeting_ui(),
+               (s_dialog && lv_obj_has_flag(s_dialog, LV_OBJ_FLAG_HIDDEN)) ? "hidden" : "shown",
+               s_caption_lbl ? lv_label_get_text(s_caption_lbl) : "");
+        fflush(stdout);
+    }
+    if (s_bench_page_probe) {
+        /* Bench probe (1123m): which tile is up, printed from the
+         * LVGL task that owns the objects. */
+        s_bench_page_probe = false;
+        lv_obj_t *active = s_tv ? lv_tileview_get_tile_active(s_tv) : NULL;
+        printf("@page tile %s, sub %d\n",
+               active == s_settings ? "settings" : active == s_face ? "face"
+               : active == s_quick_tile ? "quick" : "none",
+               muse_settings_ui_in_subpage() ? 1 : 0);
+        fflush(stdout);
+    }
+#endif
     float mode_t;
     muse_mode_t mode = muse_state_mode(&mode_t);
     float now = (float)esp_timer_get_time() / 1e6f;
@@ -3294,6 +3892,9 @@ static void frame_tick(lv_timer_t *timer)
     if (update_sleep()) {
         return;
     }
+    if (standby_face_tick(mode, mode_t, now)) {
+        return;   /* the standby face covers everything */
+    }
 #if CONFIG_MUSE_VIDEO
     if (muse_video_tick()) {
         muse_menu_close();
@@ -3315,36 +3916,12 @@ static void frame_tick(lv_timer_t *timer)
         return;
     }
 
-    /* Fast attack, slow release keeps the mouth and meter lively but readable. */
+    /* Fast attack, slow release keeps the meter lively but readable. */
     float level = muse_state_level();
     /* The voice task can switch sources after this frame read its mode. */
     if (muse_voice_in_call() &&
         ((mode == MUSE_MODE_LISTENING) != (muse_voice_call_view() == MUSE_VOICE_VIEW_LISTENING))) level = 0;
     s_level += (level - s_level) * (level > s_level ? 0.6f : 0.2f);
-
-    /* The rest pose (meeting recording) eases in and out like the level. */
-    static float s_rest_level;
-    float rest_target = muse_state_recording() ? 1.0f : 0.0f;
-    s_rest_level += (rest_target - s_rest_level) * 0.08f;
-    if (rest_target == 0.0f && s_rest_level < 0.01f) {
-        s_rest_level = 0.0f;
-    }
-
-    muse_pose_t pose = {
-        .mode = mode,
-        .t = now,
-        .mode_t = mode_t,
-        .level = s_level,
-        .happy = muse_state_happiness(),
-        .working = muse_voice_call_view() == MUSE_VOICE_VIEW_WORKING ? 1.0f : 0,
-        .rest = s_rest_level,
-        .idle = (float)muse_state_idle_secs(),
-    };
-    if (!muse_board->epaper || mode != s_last_epaper_pose) {
-        muse_pixel_render(&pose);
-        invalidate_muse();
-        s_last_epaper_pose = mode;
-    }
 
     update_status(mode, now);
 }
@@ -3363,7 +3940,7 @@ esp_err_t muse_ui_start(void)
     s_long = s_tall && s_h >= 3 * s_w;
     /* Small screens keep room for the status line and button icons. A narrow
      * one is as wide as Muse gets, in whole pixels. */
-    s_canvas_px = s_small ? s_h * 3 / 4 : MUSE_PX_W * 5;
+    s_canvas_px = s_small ? s_h * 3 / 4 : MUSE_FACE_GRID * 5;
     if (short_landscape) {
         /* Leave the header's first 40 rows and bottom captions clear. */
         s_canvas_px = s_h * 2 / 3;
@@ -3372,14 +3949,14 @@ esp_err_t muse_ui_start(void)
         s_canvas_px = muse_board->avatar_px;
     }
     if (s_canvas_px > s_w) {
-        s_canvas_px = s_w / MUSE_PX_W * MUSE_PX_W;
+        s_canvas_px = s_w / MUSE_FACE_GRID * MUSE_FACE_GRID;
     }
     s_dy = (s_h - 466) / 2;
     if (!s_small && muse_board->round && s_dy < 0) {
         /* A shorter screen moves the labels out towards its edges, but a
          * smaller circle's edges curve away from them. Keep them where they
          * are and shrink Muse to whole pixels that fit between them. */
-        s_canvas_px = (MUSE_PX_W * 5 + 2 * s_dy) / MUSE_PX_W * MUSE_PX_W;
+        s_canvas_px = (MUSE_FACE_GRID * 5 + 2 * s_dy) / MUSE_FACE_GRID * MUSE_FACE_GRID;
         s_dy = 0;
     }
 

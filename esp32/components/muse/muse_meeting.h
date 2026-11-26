@@ -64,6 +64,24 @@ bool muse_meeting_mounted(void);
  * ESP_ERR_NOT_FOUND on boards without a storage partition. */
 esp_err_t muse_meeting_storage_mount(void);
 
+/* muse_meeting_begin() result when the store has too little room for
+ * another recording (under the ~1 minute minimum above the reserve):
+ * the disk is full, not broken. Kept distinct from ESP_ERR_NO_MEM (a
+ * memory failure) and from real storage errors so the voice layer can
+ * report "storage full" instead of "storage unavailable" — the two
+ * used to share one message, and a full disk read as a dead store.
+ * ESP_ERR_INVALID_SIZE is the base code: the recording does not fit.
+ * The alias is fenced off from real storage errors in begin(): the
+ * free-space source is verified clean (esp_vfs_fat_info() in
+ * ESP-IDF v6.0.3 returns only ESP_OK / ESP_FAIL /
+ * ESP_ERR_INVALID_STATE), but the mount error chain reaches into
+ * wear levelling, whose block-device layer does return
+ * ESP_ERR_INVALID_SIZE for out-of-bounds access — so begin() maps
+ * that code to ESP_FAIL at both FAT-stack seams (mount result,
+ * space-query result), and only the space gate itself can produce
+ * the full report. */
+#define MUSE_MEETING_ERR_FULL ESP_ERR_INVALID_SIZE
+
 /* Starts a recording: picks the next MEETnnnn.WAV name (into name_out) and
  * reports how many blocks fit in the free space (max_blocks). The file is
  * open on the writer task once this returns ESP_OK. */
@@ -77,6 +95,23 @@ bool muse_meeting_write(const uint8_t block[MUSE_MEETING_BLOCK_BYTES]);
  * closes it) and waits until that is done. */
 esp_err_t muse_meeting_end(uint32_t total_samples);
 
+/* Deletes recording `index` — the same 1-based index the console list
+ * and dump use, so one number names one recording everywhere. The path
+ * is built inside the module from the index alone, never taken from
+ * the caller, so only MEETnnnn.WAV files can ever be named here: the
+ * frame library and anything else on the partition are unreachable
+ * through this API. The unlink itself runs on the writer task (it
+ * changes the FAT — a flash write — and flash writes belong on that
+ * internal stack), through the same handshake as the free-space
+ * query. ESP_ERR_NOT_FOUND when there is no such recording,
+ * ESP_ERR_INVALID_STATE while a recording is in progress. */
+esp_err_t muse_meeting_delete(int index);
+
+/* Deletes every recording, reporting how many went away through
+ * deleted_out (when non-NULL). Same writer-task discipline, same
+ * recording refusal and same sequence scan as the console list. */
+esp_err_t muse_meeting_clear(int *deleted_out);
+
 /* Serial console helpers (muse_input.c): list the recordings, and dump
  * one of them (1-based index over the MEETnnnn sequence) as base64 lines
  * on stdout. Dump returns false when there is no such file, when the
@@ -84,6 +119,11 @@ esp_err_t muse_meeting_end(uint32_t total_samples);
  * when the storage partition is not available. */
 void muse_meeting_console_list(void);
 bool muse_meeting_console_dump(int index);
+
+/* Console counterparts of the two deletes (meet.del=N / meet.clear):
+ * they print the @meet.* result lines themselves, like the list does. */
+void muse_meeting_console_delete(int index);
+void muse_meeting_console_clear(void);
 
 #ifdef __cplusplus
 }

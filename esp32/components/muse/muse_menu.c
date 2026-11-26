@@ -93,7 +93,7 @@ static const char *const ITEM_NAMES[ITEM_COUNT] = {
     [ITEM_SPEAKER] = "Speaker",
     [ITEM_BRIGHTNESS] = "Brightness",
     [ITEM_MIC] = "Mic gain",
-    [ITEM_SLEEP] = "Auto-sleep",
+    [ITEM_SLEEP] = "Auto screen off",
 #if CONFIG_MUSE_SMALL_FULL_REPLY
     [ITEM_TEXT] = "Text size",
 #endif

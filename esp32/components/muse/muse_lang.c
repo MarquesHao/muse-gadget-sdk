@@ -130,7 +130,7 @@ static const muse_lang_entry_t MENU[] = {
     { "Speaker", "Loa" },
     { "Brightness", "Độ sáng" },
     { "Mic gain", "Độ nhạy mic" },
-    { "Auto-sleep", "Tự ngủ" },
+    { "Auto screen off", "Tự tắt màn hình" },
     { "Text size", "Cỡ chữ" },
     { "Phone setup", "Cài qua điện thoại" },
     { "Status", "Trạng thái" },

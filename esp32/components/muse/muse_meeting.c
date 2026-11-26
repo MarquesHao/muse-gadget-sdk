@@ -16,6 +16,8 @@
 
 #include "muse_meeting.h"
 
+#include <dirent.h>
+#include <errno.h>
 #include <inttypes.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -26,6 +28,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_partition.h"
+#include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -53,6 +56,7 @@ static const char *TAG = "muse_meeting";
  * scarcest resource on this board. If the logged mark ever climbs
  * past ~2500 B used, raise this again. */
 #define MEET_WRITER_STACK_BYTES 3072
+#define MEET_LIST_MAX 512   /* console list: indices collected (PSRAM) before printing */
 
 /*
  * WAV header for IMA-ADPCM (format tag 0x11), one channel at 16 kHz,
@@ -81,12 +85,17 @@ typedef struct {
     uint8_t b[MUSE_MEETING_BLOCK_BYTES];
 } meet_blk_t;
 
-enum { MSG_BEGIN, MSG_DATA, MSG_END, MSG_SPACE };
+enum { MSG_BEGIN, MSG_DATA, MSG_END, MSG_SPACE, MSG_DELETE, MSG_CLEAR };
 typedef struct {
     int kind;
     meet_blk_t *blk;        /* MSG_DATA: ownership passes to the writer */
     uint32_t total_samples; /* MSG_END */
     char name[20];          /* MSG_BEGIN */
+    int index;              /* MSG_DELETE: the recording's 1-based index */
+    uint32_t seq;           /* MSG_DELETE/MSG_CLEAR: completion identity
+                             * on the delete channel (s_del_ack_seq) */
+    int64_t deadline_us;    /* MSG_DELETE/MSG_CLEAR: drop if the writer
+                             * reaches the message after this time */
 } meet_msg_t;
 
 static wl_handle_t s_wl = WL_INVALID_HANDLE;
@@ -100,6 +109,11 @@ static atomic_int s_lock_state;    /* same protocol, for s_lock alone */
 static esp_err_t s_init_err = ESP_OK;
 static volatile esp_err_t s_op_err = ESP_OK;
 static volatile uint64_t s_free_bytes;   /* MSG_SPACE result: writer fills, begin() reads after s_done */
+static SemaphoreHandle_t s_del_done;     /* the delete channel's own completion (see delete_handshake) */
+static volatile esp_err_t s_del_err = ESP_OK;   /* MSG_DELETE/MSG_CLEAR result */
+static volatile int s_del_count;         /* MSG_DELETE/MSG_CLEAR result: files removed */
+static volatile uint32_t s_del_ack_seq;  /* seq of the delete the writer last acked */
+static uint32_t s_del_seq;               /* delete_handshake's counter (one caller at a time) */
 static FILE *s_fp;                 /* writer task only */
 static uint32_t s_data_bytes;      /* writer task only */
 static char s_fp_path[32];         /* writer task only */
@@ -118,6 +132,46 @@ static uint32_t get_u32(const uint8_t *at)
 {
     return (uint32_t)at[0] | (uint32_t)at[1] << 8 | (uint32_t)at[2] << 16
            | (uint32_t)at[3] << 24;
+}
+
+/* A recording's directory-entry name, exactly: "MEET" + 4 digits +
+ * ".WAV", index 1..9999. The directory scans (list, clear, boot
+ * salvage) accept entries with this matcher and nothing else, so
+ * frame assets and any foreign file on the partition are invisible
+ * to them — a scan can never reach a file that is not a recording. */
+static bool meet_name_index(const char *name, int *index_out)
+{
+    if (strlen(name) != 12 || memcmp(name, "MEET", 4) != 0
+        || memcmp(name + 8, ".WAV", 4) != 0) {
+        return false;
+    }
+    int v = 0;
+    for (int i = 4; i < 8; i++) {
+        if (name[i] < '0' || name[i] > '9') {
+            return false;
+        }
+        v = v * 10 + (name[i] - '0');
+    }
+    if (v < 1) {
+        return false;
+    }
+    if (index_out) {
+        *index_out = v;
+    }
+    return true;
+}
+
+/* Compose MEET_BASE "/" + name for a name the matcher just accepted:
+ * exactly 12 chars, so the result is exactly 18 + NUL and fits the
+ * 32-byte path buffers with room to spare. memcpy, not snprintf —
+ * the compiler cannot see the matcher's length guarantee and warns
+ * (rightly, for an arbitrary dirent) about truncating a 255-byte
+ * d_name into 32 bytes. */
+static void meet_path(char path[32], const char *name)
+{
+    memcpy(path, MEET_BASE "/", 6);
+    memcpy(path + 6, name, 12);
+    path[18] = '\0';
 }
 
 static void writer_task(void *arg)
@@ -216,6 +270,121 @@ static void writer_task(void *arg)
             s_op_err = esp_vfs_fat_info(MEET_BASE, &total, &freeb);
             s_free_bytes = freeb;
             xSemaphoreGive(s_done);
+        } else if (m.kind == MSG_DELETE) {
+            /* Deletion changes the FAT — a flash write — so it runs
+             * here on the writer, like every other store mutation,
+             * never on the console task that asked for it. The path
+             * is built from the index alone: only a MEETnnnn.WAV name
+             * can come out of it, so nothing else on the partition is
+             * reachable. The API refuses while a recording is armed;
+             * the open-file check is the second line of that defence,
+             * against the one file this task is writing right now.
+             * A message reached after its deadline is dropped
+             * unexecuted and unacked: its caller already reported a
+             * timeout, and a late delete must not change the store
+             * behind that report. Only a genuinely missing file is
+             * "no such recording"; any other failure is itself. */
+            if (m.deadline_us && esp_timer_get_time() > m.deadline_us) {
+                ESP_LOGW(TAG, "delete arrived after its deadline: dropped");
+            } else {
+                char path[32];
+                snprintf(path, sizeof(path), MEET_BASE "/MEET%04d.WAV", m.index);
+                s_del_count = 0;
+                struct stat st;
+                if (stat(path, &st) != 0) {
+                    s_del_err = errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
+                } else if (!S_ISREG(st.st_mode)) {
+                    /* A directory wearing a recording's name is not
+                     * a recording (the matcher matches names only). */
+                    s_del_err = ESP_ERR_NOT_FOUND;
+                } else if (s_fp && !strcmp(path, s_fp_path)) {
+                    s_del_err = ESP_ERR_INVALID_STATE;
+                } else if (remove(path) == 0) {
+                    s_del_err = ESP_OK;
+                    s_del_count = 1;
+                    ESP_LOGI(TAG, "deleted %s", path + 6);
+                } else {
+                    s_del_err = errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
+                }
+                s_del_ack_seq = m.seq;
+                xSemaphoreGive(s_del_done);
+            }
+        } else if (m.kind == MSG_CLEAR) {
+            /* Directory enumeration, NOT the sequence scan the list
+             * used to share: one delete can leave a gap in the
+             * MEETnnnn sequence, and a gap-stopped clear would report
+             * success while later recordings stayed behind — invisible
+             * to the list as well, and stuck on a full store. Each
+             * pass re-opens the directory and removes ONE entry the
+             * matcher accepts, so the directory is never modified
+             * while it is being iterated, and only recording names
+             * can ever be picked. The open file is skipped, not
+             * stopped for (the API refuses mid-recording anyway; this
+             * keeps the writer's own file safe regardless of the
+             * caller). A removal failure stops the sweep and is
+             * reported with the count that did go, via s_del_count. */
+            if (m.deadline_us && esp_timer_get_time() > m.deadline_us) {
+                ESP_LOGW(TAG, "clear arrived after its deadline: dropped");
+            } else {
+                s_del_count = 0;
+                s_del_err = ESP_OK;
+                while (s_del_count < 9999) {
+                    char victim[32] = "";
+                    DIR *d = opendir(MEET_BASE);
+                    if (!d) {
+                        s_del_err = ESP_FAIL;
+                        break;
+                    }
+                    /* readdir returns NULL for end-of-directory AND
+                     * for a read failure; errno tells them apart, and
+                     * only EOF may end a pass quietly — a failed scan
+                     * must not ack success over files still present. */
+                    bool read_err = false;
+                    struct dirent *e;
+                    int idx;
+                    for (;;) {
+                        errno = 0;
+                        e = readdir(d);
+                        if (!e) {
+                            read_err = errno != 0;
+                            break;
+                        }
+                        if (!meet_name_index(e->d_name, &idx)) {
+                            continue;
+                        }
+                        char path[32];
+                        meet_path(path, e->d_name);
+                        if (s_fp && !strcmp(path, s_fp_path)) {
+                            continue;
+                        }
+                        struct stat vst;
+                        if (stat(path, &vst) != 0 || !S_ISREG(vst.st_mode)) {
+                            continue;   /* not a recording file */
+                        }
+                        strlcpy(victim, path, sizeof(victim));
+                        break;
+                    }
+                    closedir(d);
+                    if (read_err) {
+                        s_del_err = ESP_FAIL;
+                        break;
+                    }
+                    if (!victim[0]) {
+                        break;
+                    }
+                    if (remove(victim) == 0) {
+                        s_del_count++;
+                    } else {
+                        s_del_err = errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
+                        break;
+                    }
+                }
+                if (s_del_count > 0) {
+                    ESP_LOGI(TAG, "cleared %d recording(s)", s_del_count);
+                }
+                s_del_ack_seq = m.seq;
+                xSemaphoreGive(s_del_done);
+            }
         } else {   /* MSG_END */
             if (s_fp) {
                 bool empty = m.total_samples == 0 && s_data_bytes == 0;
@@ -295,7 +464,7 @@ static StackType_t s_writer_stack[MEET_WRITER_STACK_BYTES / sizeof(StackType_t)]
 /* Undo a partial setup() so a later retry starts from nothing. Only
  * setup() calls this, before s_setup is set, so no other task can be
  * holding the queues yet. */
-static void setup_undo(meet_blk_t *pool)
+static void setup_undo(meet_blk_t **pool)
 {
     if (s_wq) {
         vQueueDelete(s_wq);
@@ -309,7 +478,16 @@ static void setup_undo(meet_blk_t *pool)
         vSemaphoreDelete(s_done);
         s_done = NULL;
     }
-    heap_caps_free(pool);
+    if (s_del_done) {
+        vSemaphoreDelete(s_del_done);
+        s_del_done = NULL;
+    }
+    if (pool) {
+        for (int i = 0; i < MEET_POOL_BLOCKS; i++) {
+            heap_caps_free(pool[i]);
+        }
+        heap_caps_free(pool);
+    }
 }
 
 static esp_err_t setup(void)
@@ -320,17 +498,43 @@ static esp_err_t setup(void)
     if (lock_init_once() != ESP_OK) {
         return ESP_ERR_NO_MEM;
     }
-    meet_blk_t *pool = heap_caps_malloc(MEET_POOL_BLOCKS * sizeof(meet_blk_t), MALLOC_CAP_SPIRAM);
+    /* The pool is claimed a block at a time, not as one 24 KB
+     * run: nothing ever walks it as an array — blocks travel
+     * through the free queue by pointer — and the 1123o steady
+     * state cannot promise 24 KB whole (largest run measured
+     * 12–18 KB), which left meeting setup failing NO_MEM on a
+     * gadget holding tens of KB free in pieces (1123o
+     * boot-reserve round). A short pool is a failed setup,
+     * undone whole by the queue-depth check below: a recorder
+     * quietly holding fewer blocks than its queues promise
+     * would corrupt its own accounting. */
+    meet_blk_t **pool = heap_caps_calloc(MEET_POOL_BLOCKS, sizeof(meet_blk_t *), MALLOC_CAP_SPIRAM);
+    if (pool) {
+        for (int i = 0; i < MEET_POOL_BLOCKS; i++) {
+            pool[i] = heap_caps_malloc(sizeof(meet_blk_t), MALLOC_CAP_SPIRAM);
+            if (!pool[i]) {
+                break;
+            }
+        }
+    }
     s_wq = xQueueCreate(MEET_POOL_BLOCKS + 4, sizeof(meet_msg_t));
     s_freeq = xQueueCreate(MEET_POOL_BLOCKS, sizeof(meet_blk_t *));
     s_done = xSemaphoreCreateBinary();
-    if (!pool || !s_wq || !s_freeq || !s_done) {
+    s_del_done = xSemaphoreCreateBinary();
+    if (!pool || !s_wq || !s_freeq || !s_done || !s_del_done) {
         setup_undo(pool);
         return ESP_ERR_NO_MEM;
     }
     for (int i = 0; i < MEET_POOL_BLOCKS; i++) {
-        meet_blk_t *blk = &pool[i];
+        meet_blk_t *blk = pool[i];
+        if (!blk) {
+            break;
+        }
         xQueueSend(s_freeq, &blk, 0);
+    }
+    if (uxQueueMessagesWaiting(s_freeq) != MEET_POOL_BLOCKS) {
+        setup_undo(pool);
+        return ESP_ERR_NO_MEM;
     }
     /* Static creation (s_writer_stack, plain .bss): creating the
      * writer asks the heap for no stack block at all, so first use
@@ -546,8 +750,10 @@ static void salvage_one(const char *path, long size)
 }
 
 /* Caller holds s_lock with the partition mounted (muse_meeting_mount).
- * Recordings are created in sequence, so the first missing index ends
- * the scan, exactly as in the console list. */
+ * The scan enumerates the directory through the recording-name
+ * matcher, exactly as in the console list: a delete can leave a gap
+ * in the sequence, and a gap-stopped scan would leave every orphan
+ * after it unrescued. */
 static void salvage_orphans(void)
 {
     /* Snapshot the live recording under the caller's lock — begin()
@@ -557,18 +763,28 @@ static void salvage_orphans(void)
     bool recording = s_recording;
     char current[sizeof(s_current)];
     strlcpy(current, s_current, sizeof(current));
-    char path[32];
-    struct stat st;
-    for (int i = 1; i < 10000; i++) {
-        snprintf(path, sizeof(path), MEET_BASE "/MEET%04d.WAV", i);
-        if (stat(path, &st) != 0) {
-            break;
+    DIR *d = opendir(MEET_BASE);
+    if (!d) {
+        return;
+    }
+    struct dirent *e;
+    int idx;
+    while ((e = readdir(d)) != NULL) {
+        if (!meet_name_index(e->d_name, &idx)) {
+            continue;
         }
+        char path[32];
+        meet_path(path, e->d_name);
         if (recording && strcmp(path + 6, current) == 0) {
             continue;
         }
+        struct stat st;
+        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+            continue;   /* not a recording file (a same-named directory is not ours) */
+        }
         salvage_one(path, (long)st.st_size);
     }
+    closedir(d);
 }
 
 /*
@@ -665,7 +881,11 @@ esp_err_t muse_meeting_begin(char *name_out, size_t name_cap, uint32_t *max_bloc
     xSemaphoreGive(s_lock);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "storage mount: %s", esp_err_to_name(err));
-        return err;
+        /* The mount's error chain reaches into wear levelling, whose
+         * block-device layer does know ESP_ERR_INVALID_SIZE — the
+         * code MUSE_MEETING_ERR_FULL aliases. A real mount failure
+         * must never be worded as a full disk (see the header). */
+        return err == MUSE_MEETING_ERR_FULL ? ESP_FAIL : err;
     }
     int idx = next_index();
     if (idx < 0) {
@@ -691,11 +911,16 @@ esp_err_t muse_meeting_begin(char *name_out, size_t name_cap, uint32_t *max_bloc
         return ESP_ERR_TIMEOUT;
     }
     if (s_op_err != ESP_OK) {
-        return s_op_err;
+        /* Same alias guard as the mount above: the space result
+         * comes from the FAT stack, never from the gate below. */
+        return s_op_err == MUSE_MEETING_ERR_FULL ? ESP_FAIL : s_op_err;
     }
     uint64_t free_bytes = s_free_bytes;
     if (free_bytes < MEET_RESERVE_BYTES + MEET_MIN_FREE_BLOCKS * MUSE_MEETING_BLOCK_BYTES) {
-        return ESP_ERR_NO_MEM;   /* under a minute left: call it full */
+        /* Under a minute left: the disk is full. Its own code, not
+         * NO_MEM — the voice layer words the report from it ("storage
+         * full", not "storage unavailable", not "out of memory"). */
+        return MUSE_MEETING_ERR_FULL;
     }
     if (max_blocks) {
         *max_blocks = (uint32_t)((free_bytes - MEET_RESERVE_BYTES) / MUSE_MEETING_BLOCK_BYTES);
@@ -790,13 +1015,64 @@ void muse_meeting_console_list(void)
     recording = s_recording;
     strlcpy(current, s_current, sizeof(current));
     xSemaphoreGive(s_lock);
+    /* Directory enumeration, not a sequence scan: a single delete can
+     * leave a gap in the MEETnnnn sequence, and a gap-stopped list
+     * would hide every recording after it — the operator would read
+     * count=0 on a store that still holds files. The matcher accepts
+     * recording names only, so frame assets never appear here. The
+     * indices are collected in PSRAM and insertion-sorted, so the
+     * output order is the numbering the operator uses. */
+    int *idxs = heap_caps_malloc(MEET_LIST_MAX * sizeof(int), MALLOC_CAP_SPIRAM);
+    if (!idxs) {
+        printf("@meet.error list failed: no memory\n");
+        fflush(stdout);
+        return;
+    }
     int count = 0;
-    for (int i = 1; i < 10000; i++) {
+    bool truncated = false;
+    DIR *d = opendir(MEET_BASE);
+    if (!d) {
+        printf("@meet.error list failed: cannot open the directory\n");
+        heap_caps_free(idxs);
+        fflush(stdout);
+        return;
+    }
+    struct dirent *e;
+    int idx;
+    for (;;) {
+        errno = 0;
+        e = readdir(d);
+        if (!e) {
+            /* NULL is end-of-directory or a read failure; a failed
+             * scan must not present as a complete list. */
+            if (errno != 0) {
+                truncated = true;
+            }
+            break;
+        }
+        if (!meet_name_index(e->d_name, &idx)) {
+            continue;
+        }
+        if (count == MEET_LIST_MAX) {
+            truncated = true;
+            continue;
+        }
+        int at = count++;
+        while (at > 0 && idxs[at - 1] > idx) {
+            idxs[at] = idxs[at - 1];
+            at--;
+        }
+        idxs[at] = idx;
+    }
+    closedir(d);
+    int shown = 0;
+    for (int k = 0; k < count; k++) {
+        int i = idxs[k];
         char path[32];
         struct stat st;
         snprintf(path, sizeof(path), MEET_BASE "/MEET%04d.WAV", i);
-        if (stat(path, &st) != 0) {
-            break;
+        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+            continue;
         }
         uint32_t samples = 0;
         FILE *f = fopen(path, "rb");
@@ -811,9 +1087,10 @@ void muse_meeting_console_list(void)
         printf("@meet.file {\"name\":\"MEET%04d.WAV\",\"bytes\":%ld,\"seconds\":%.1f%s}\n", i,
                (long)st.st_size, (double)samples / MUSE_MEETING_RATE,
                recording && !strcmp(path + 6, current) ? ",\"recording\":true" : "");
-        count++;
+        shown++;
     }
-    printf("@meet.list_end {\"count\":%d}\n", count);
+    printf("@meet.list_end {\"count\":%d%s}\n", shown, truncated ? ",\"truncated\":true" : "");
+    heap_caps_free(idxs);
     fflush(stdout);
 }
 
@@ -866,4 +1143,132 @@ bool muse_meeting_console_dump(int index)
     printf("@meet.end\n");
     fflush(stdout);
     return true;
+}
+
+/* One delete message on the writer, waited out. Deletes complete on
+ * their OWN channel (s_del_done / s_del_err), not the voice path's
+ * s_done / s_op_err: begin, space and end all wait on s_done from the
+ * one voice task, sequentially, so they cannot steal each other's
+ * acks — but a console delete waiting there could have its ack taken
+ * by a begin(), handing begin the delete's result while its own
+ * BEGIN still sat queued behind the delete (and the reverse).
+ * Completions carry the request's seq (s_del_ack_seq): a delete that
+ * was already executing when its caller timed out still acks when it
+ * finishes, and the next caller must not read that ack as its own —
+ * it discards acks whose seq is not its request's and keeps waiting.
+ * The whole call shares one 10 s envelope (deadline_us): queueing
+ * (bounded at 2 s) and waiting both count against it, and a writer
+ * that only reaches the message after the deadline drops it
+ * unexecuted and unacked, so a delete reported as timed out never
+ * starts changing the store afterwards. A stale token is drained
+ * before sending. The caller has mounted the store and checked the
+ * recording state. */
+static esp_err_t delete_handshake(int kind, int index, int *deleted_out)
+{
+    while (xSemaphoreTake(s_del_done, 0) == pdTRUE) {
+    }
+    uint32_t seq = ++s_del_seq;
+    int64_t deadline = esp_timer_get_time() + 10000000;
+    meet_msg_t m = { .kind = kind, .index = index, .seq = seq, .deadline_us = deadline };
+    if (xQueueSend(s_wq, &m, pdMS_TO_TICKS(2000)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    for (;;) {
+        int64_t left_us = deadline - esp_timer_get_time();
+        if (left_us <= 0) {
+            return ESP_ERR_TIMEOUT;
+        }
+        if (xSemaphoreTake(s_del_done, pdMS_TO_TICKS((uint32_t)(left_us / 1000))) != pdTRUE) {
+            return ESP_ERR_TIMEOUT;
+        }
+        if (s_del_ack_seq == seq) {
+            break;   /* ours; an earlier call's late ack is not */
+        }
+    }
+    if (deleted_out) {
+        *deleted_out = s_del_count;
+    }
+    return s_del_err;
+}
+
+/* The delete entry points' shared front half: set the store up, mount
+ * it (never format — the boot-time mount owns that) and refuse while a
+ * recording is in progress. The refusal is checked under s_lock,
+ * where begin() arms the recording state; the writer re-checks its
+ * open file when the message lands, so a begin() racing this call
+ * still cannot lose the recording it is starting. */
+static esp_err_t delete_prepare(void)
+{
+    esp_err_t err = init_once();
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (!muse_meeting_mounted()) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        err = mount(false);
+        xSemaphoreGive(s_lock);
+        if (err != ESP_OK) {
+            return err;
+        }
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool recording = s_recording;
+    xSemaphoreGive(s_lock);
+    return recording ? ESP_ERR_INVALID_STATE : ESP_OK;
+}
+
+esp_err_t muse_meeting_delete(int index)
+{
+    if (index < 1 || index > 9999) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_err_t err = delete_prepare();
+    if (err != ESP_OK) {
+        return err;
+    }
+    return delete_handshake(MSG_DELETE, index, NULL);
+}
+
+esp_err_t muse_meeting_clear(int *deleted_out)
+{
+    esp_err_t err = delete_prepare();
+    if (err != ESP_OK) {
+        return err;
+    }
+    return delete_handshake(MSG_CLEAR, 0, deleted_out);
+}
+
+void muse_meeting_console_delete(int index)
+{
+    esp_err_t err = muse_meeting_delete(index);
+    if (err == ESP_OK) {
+        printf("@meet.deleted {\"name\":\"MEET%04d.WAV\"}\n", index);
+    } else if (err == ESP_ERR_NOT_FOUND || err == ESP_ERR_INVALID_ARG) {
+        printf("@meet.error no such recording\n");
+    } else if (err == ESP_ERR_INVALID_STATE) {
+        printf("@meet.error recording in progress\n");
+    } else if (err == ESP_ERR_TIMEOUT) {
+        printf("@meet.error delete timed out\n");
+    } else {
+        printf("@meet.error delete failed: %s\n", esp_err_to_name(err));
+    }
+    fflush(stdout);
+}
+
+void muse_meeting_console_clear(void)
+{
+    int deleted = 0;
+    esp_err_t err = muse_meeting_clear(&deleted);
+    if (err == ESP_OK) {
+        printf("@meet.cleared {\"count\":%d}\n", deleted);
+    } else if (err == ESP_ERR_INVALID_STATE) {
+        printf("@meet.error recording in progress\n");
+    } else if (err == ESP_ERR_TIMEOUT) {
+        printf("@meet.error clear timed out\n");
+    } else if (deleted > 0) {
+        printf("@meet.error clear failed: %s after %d deleted\n", esp_err_to_name(err), deleted);
+    } else {
+        printf("@meet.error clear failed: %s\n", esp_err_to_name(err));
+    }
+    fflush(stdout);
 }

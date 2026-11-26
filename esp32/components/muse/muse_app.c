@@ -16,6 +16,7 @@
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
@@ -26,12 +27,16 @@
 #include "muse_ble.h"
 #include "muse_chat.h"
 #include "muse_input.h"
+#include "muse_link.h"
 #include "muse_meeting.h"
 #include "muse_settings.h"
 #include "muse_state.h"
 #include "muse_text.h"
 #include "muse_ui.h"
 #include "muse_voice.h"
+#if CONFIG_MUSE_WAKE
+#include "muse_wake.h"
+#endif
 #include "muse_wifi.h"
 #if CONFIG_MUSE_VIDEO_WIFI
 #include "muse_video_wifi.h"
@@ -68,6 +73,33 @@ static void on_setting(muse_setting_t what)
 
 const muse_board_t *muse_board;
 
+/* Voice start has to wait out Link's boot connect. Audio init's I2S DMA
+ * allocation is the one boot allocation that cannot fail soft — the BSP
+ * and codec chain turn ESP_ERR_NO_MEM into an abort — and it lands a
+ * few seconds in, right inside the connect transient (Wi-Fi join, the
+ * VM session's TLS and WebSocket buffers), when internal RAM bottoms
+ * out. Losing that race was an occasional reboot, and a boot loop
+ * whenever anything else held internal RAM at the same moment. Link's
+ * state leaves CONNECTING only once the session is up or the attempt
+ * has failed and backed off, so wait for that; the cap keeps a gadget
+ * on a dead network from sitting mute (local meeting recording still
+ * needs its audio), and muse_audio_init retries a failed codec
+ * bring-up as a second line of defence. */
+static void wait_link_settled(void)
+{
+    const int64_t t0 = esp_timer_get_time();
+    muse_link_state_t st = muse_link_state();
+    while ((st == MUSE_LINK_BOOT || st == MUSE_LINK_CONNECTING)
+           && esp_timer_get_time() - t0 < 15 * 1000 * 1000) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+        st = muse_link_state();
+    }
+    ESP_LOGI(TAG, "audio init waited %lld ms for link (state %s, free internal %u)",
+             (long long)((esp_timer_get_time() - t0) / 1000),
+             muse_link_state_name(st),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+}
+
 void muse_app_run(const muse_board_t *board)
 {
     muse_board = board;
@@ -76,6 +108,15 @@ void muse_app_run(const muse_board_t *board)
     ESP_ERROR_CHECK(muse_settings_init());
     muse_settings_set_listener(on_setting);
     muse_state_init();
+#if CONFIG_MUSE_WAKE
+    /* Seamless wake's boot window: with the switch on, the
+     * detector pipeline is built and held here — after the
+     * settings load, before the UI starts (the frame library
+     * rides the UI) and fragments PSRAM past what the arena
+     * can claim whole at runtime. With the switch off this
+     * holds nothing. See muse_wake_boot_reserve. */
+    muse_wake_boot_reserve();
+#endif
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
     ESP_ERROR_CHECK(muse_review_init());
 #endif
@@ -101,11 +142,14 @@ void muse_app_run(const muse_board_t *board)
         ESP_LOGI(TAG, "display-only board: no microphone or speaker");
         muse_state_set_mode(MUSE_MODE_IDLE);
         muse_state_set_caption("%s", "");
-    } else if (muse_voice_start(q) != ESP_OK) {
-        ESP_LOGE(TAG, "voice pipeline unavailable");
     } else {
-        muse_state_set_mode(MUSE_MODE_IDLE);
-        muse_state_set_caption("%s", "");   /* the button icons say how to talk */
+        wait_link_settled();
+        if (muse_voice_start(q) != ESP_OK) {
+            ESP_LOGE(TAG, "voice pipeline unavailable");
+        } else {
+            muse_state_set_mode(MUSE_MODE_IDLE);
+            muse_state_set_caption("%s", "");   /* the button icons say how to talk */
+        }
     }
 
     /* Meeting storage prewarm, deliberately AFTER voice start: audio init

@@ -36,20 +36,17 @@ extern "C" {
  * When the build links an embedded boot still (muse_boot_still.h),
  * attach decodes and shows it before returning, and it stays the
  * fallback for anything unavailable — no storage partition, a mount
- * the firmware refuses, a missing or undecodable asset. Only a build
- * with no still leaves the pixel face showing in those cases: the
- * image widget then simply stays hidden. Runs in the LVGL task
+ * the firmware refuses, a missing or undecodable asset. A build with
+ * no still simply leaves the image widget hidden over the UI's black
+ * backing canvas in those cases. Runs in the LVGL task
  * (build_screen), like every other widget creation.
  */
 void muse_frames_attach(lv_obj_t *face);
 
 /*
  * Whether the embedded boot still decoded and is up (see
- * muse_boot_still.h). muse_ui.c reads this right after
- * muse_frames_attach() to decide the pixel canvas's fate from the
- * same signal the player falls back on — the decode outcome, not
- * merely the still being linked — so a still that failed to decode
- * leaves the pixel face alive as the fallback instead of blanking it.
+ * muse_boot_still.h): the signal the player falls back on — the
+ * decode outcome, not merely the still being linked.
  */
 bool muse_frames_boot_still_up(void);
 
@@ -93,6 +90,14 @@ void muse_frames_pet_tap(void);
  * like every other widget call; a no-op when no face widget is up.
  */
 void muse_frames_squash(void);
+
+#if defined(CONFIG_MUSE_WAKE_SPIKE) || defined(CONFIG_MUSE_WAKE_SPIKE2)
+/* Wake-spike instrumentation: cumulative standby (V_STANDBY) buffer
+ * swaps and grid-skip events, so the bench can prove the standby
+ * animation kept its cadence while the wake detector was resident.
+ * Bench builds only. */
+void muse_frames_spike_standby_stats(uint32_t *swaps, uint32_t *skipped);
+#endif
 
 #ifdef __cplusplus
 }

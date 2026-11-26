@@ -49,6 +49,8 @@ typedef enum {
     MUSE_SETTING_VOICE_NOTES,
     MUSE_SETTING_GADGET_MODE,
     MUSE_SETTING_LANG,
+    MUSE_SETTING_STANDBY,      /* on/off or brightness: polled where used */
+    MUSE_SETTING_WAKE,         /* on/off, mode or word: stored, not yet read */
 } muse_setting_t;
 
 typedef void (*muse_setting_cb_t)(muse_setting_t what);
@@ -61,6 +63,24 @@ bool muse_settings_speaker_on(void);    /* off: replies are shown, not played */
 int muse_settings_mic_gain(void);       /* dB, 0..MUSE_MIC_GAIN_MAX */
 int muse_settings_brightness(void);     /* 10..100 */
 int muse_settings_sleep_s(void);        /* 0 = never */
+/* Charging-upright standby (Sleep page): off disables the feature
+ * entirely; the brightness is the percentage of the normal brightness
+ * the sleeping face runs at while standby holds the screen on. */
+bool muse_settings_standby_on(void);
+int muse_settings_standby_brightness(void);   /* 10..100 */
+/* Seamless wake (Hugh, 2026-11-24 settings; feature in 1123o,
+ * 2026-11-25). The mode says what a detection does: WORD (0) =
+ * wake at once and take the next sentence as a turn; JUDGE (1) =
+ * record the next sentence and let Muse judge whether it was
+ * meant for the gadget before anything is said back. The wake
+ * word is fixed — "Hi Muse", the one trained model — so the
+ * stored wake_word value is legacy: kept in NVS so old saves load
+ * unchanged, read by nothing. */
+enum { MUSE_WAKE_MODE_WORD, MUSE_WAKE_MODE_JUDGE, MUSE_WAKE_MODE_COUNT };
+enum { MUSE_WAKE_WORD_HELLO, MUSE_WAKE_WORD_MUSE_HELLO, MUSE_WAKE_WORD_HI, MUSE_WAKE_WORD_COUNT };
+bool muse_settings_wake_on(void);   /* default off */
+int muse_settings_wake_mode(void);
+int muse_settings_wake_word(void);
 /* Reply text size on small screens with full-screen replies. */
 enum { MUSE_TEXT_SMALL, MUSE_TEXT_MEDIUM, MUSE_TEXT_LARGE };
 int muse_settings_text_size(void);
@@ -100,6 +120,11 @@ void muse_settings_set_speaker_on(bool on);
 void muse_settings_set_mic_gain(int db);
 void muse_settings_set_brightness(int pct);
 void muse_settings_set_sleep_s(int secs);
+void muse_settings_set_standby_on(bool on);
+void muse_settings_set_standby_brightness(int pct);
+void muse_settings_set_wake_on(bool on);
+void muse_settings_set_wake_mode(int mode);
+void muse_settings_set_wake_word(int word);
 void muse_settings_set_text_size(int size);
 void muse_settings_set_wifi_on(bool on);
 void muse_settings_set_ble_on(bool on);

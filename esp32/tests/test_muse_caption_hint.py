@@ -260,11 +260,15 @@ class CaptionHint(unittest.TestCase):
         voice = (MUSE / "muse_voice.c").read_text()
         # Replies, errors from Muse and status stay up: go_idle() keeps a plain caption.
         self.assertNotIn("muse_state_set_hint", function(voice, "go_idle"))
-        # too_short()'s notice, worded for press-toggle notes or for holding,
-        # and the meeting press path's starting notice (a hint since the
-        # 2026-11-18 fix round: it must not outlive the mode either).
+        # too_short()'s notice, worded for press-toggle notes or for
+        # holding. The meeting press path's old "MEETING - STARTING"
+        # hint is gone with Hugh's entry flow (2026-11-22): the ASK
+        # prompt on the band replaced it, and a press now only
+        # latches a start request. The wake turn's press-cancel
+        # (Hugh 2026-11-26) flashes "CANCELLED": the discard stays
+        # silent, the press must not feel ignored.
         self.assertEqual(re.findall(r'muse_state_set_hint\("([^"]*)"\)', voice),
-                         ["RECORD A LONGER NOTE", "HOLD LONGER TO TALK", "MEETING - STARTING"])
+                         ["RECORD A LONGER NOTE", "HOLD LONGER TO TALK", "CANCELLED"])
         self.assertIn("muse_state_set_hint", function(voice, "too_short"))
         self.assertNotIn('go_idle("HOLD LONGER TO TALK")', voice)
         self.assertNotIn('go_idle("RECORD A LONGER NOTE")', voice)

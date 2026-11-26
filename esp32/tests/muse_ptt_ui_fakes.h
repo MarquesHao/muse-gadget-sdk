@@ -74,6 +74,7 @@ typedef int lv_align_t;
 typedef struct lv_obj lv_obj_t;
 typedef struct lv_display lv_display_t;
 typedef struct lv_indev lv_indev_t;
+typedef struct _lv_font_t lv_font_t;
 
 typedef int nvs_handle_t;
 typedef int nvs_open_mode_t;

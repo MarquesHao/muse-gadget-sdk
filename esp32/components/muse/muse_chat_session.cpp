@@ -87,6 +87,7 @@ extern "C" {
  * rather than via muse_frames.h, which pulls in lvgl.h. */
 extern "C" __attribute__((weak)) bool muse_frames_hold(bool on);
 #include "muse_chat_priv.h"
+#include "muse_wake_core.h"
 #include "sdkconfig.h"
 #if CONFIG_MUSE_REALTIME_VOICE
 #include "muse_voice_call_priv.h"
@@ -188,6 +189,13 @@ struct ev_t {
 static QueueHandle_t s_cmds, s_events;
 static StreamBufferHandle_t s_in, s_out;
 static std::atomic<uint32_t> s_gen{0};
+
+/* The judge-probe arm (muse_hatch_turn_arm_judge): written by the
+ * voice task just before it posts CMD_BEGIN, consumed by the next
+ * voice turn_start. The flag's atomic exchange orders the string
+ * copy before the session task reads it. */
+static std::atomic<bool> s_arm_judge{false};
+static char s_arm_note_msg[512];
 static std::atomic<bool> s_resting{false};
 
 /* ---- Connection ---- */
@@ -260,6 +268,9 @@ struct turn_t {
     uint32_t review;         /* this turn's identity for reply review (typed turns all have gen 0) */
 #endif
     bool text;               /* typed at the console: the reply goes there, unspoken */
+    bool judge;              /* a seamless-wake judge probe: the note carries note_msg,
+                              * and a sentinel reply is discarded at the settle */
+    char note_msg[512];      /* the probe instruction for the note's "message" field */
     bool end_requested, end_sent, chat_posted, acked;
     int64_t dict_id, chat_id;
     int64_t start_us, end_sent_us, chat_us, last_event_us, last_content_us;
@@ -946,7 +957,13 @@ static bool connect_once(char *err, size_t err_cap, int *http_status)
     cfg.timeout_ms = 15000;
     int64_t t0 = now_us();
     if (esp_tls_conn_new_sync(s_host, strlen(s_host), NOISE_PORT, &cfg, c.tls) != 1) {
-        snprintf(err, err_cap, "Can't reach %s", s_host);
+        /* strlcpy/strlcat, not snprintf("%s"): at -Os the compiler
+         * proves the hostname can truncate into the smallest
+         * caller's buffer and -Werror=format-truncation fires. The
+         * bounded copies say the same thing and truncate just as
+         * safely. */
+        strlcpy(err, "Can't reach ", err_cap);
+        strlcat(err, s_host, err_cap);
         return false;
     }
     int status = ws_upgrade(c.tls, s_vm.vm_id, s_vm.vm_token);
@@ -1129,6 +1146,18 @@ static bool turn_start(uint32_t gen, bool text)
     s_turn.review = muse_review_turn();
 #endif
     s_turn.text = text;
+    if (!text && s_arm_judge.exchange(false)) {
+        /* The voice task arms immediately before the begin it
+         * posts itself (go_live is record_wake's first step), and
+         * every begin/incoming post originates from that same
+         * task, so no other turn can start in between and take
+         * the arm. The one real rival — a held note waiting to
+         * replay — is excluded by the voice task degrading judge
+         * to direct while any held note exists. Were a future
+         * second poster added, this pairing would need a token. */
+        s_turn.judge = true;
+        strlcpy(s_turn.note_msg, s_arm_note_msg, sizeof(s_turn.note_msg));
+    }
     s_turn.tts_msg = -1;
     memset(s_marks, 0, sizeof(s_marks));
     s_reply_shown[0] = '\0';
@@ -1235,6 +1264,48 @@ static bool send_note_part(bool last)
     return send_body(s_turn.chat_id, s_turn.chunk, n, last);
 }
 
+/* JSON string escaping for the one field a judge probe fills:
+ * quotes, backslashes and control characters. Everything else —
+ * the probe text's UTF-8 included — passes through byte for byte.
+ * Writes at most cap-1 characters plus the NUL; returns the length
+ * written, or 0 when it didn't fit (the caller fails the open). */
+static size_t json_escape(char *out, size_t cap, const char *in)
+{
+    size_t o = 0;
+    for (const char *p = in; *p; p++) {
+        char tmp[8];
+        const char *rep = tmp;
+        size_t rl;
+        unsigned char c = static_cast<unsigned char>(*p);
+        switch (c) {
+        case '"': rep = "\\\""; rl = 2; break;
+        case '\\': rep = "\\\\"; rl = 2; break;
+        case '\n': rep = "\\n"; rl = 2; break;
+        case '\r': rep = "\\r"; rl = 2; break;
+        case '\t': rep = "\\t"; rl = 2; break;
+        default:
+            if (c < 0x20) {
+                snprintf(tmp, sizeof(tmp), "\\u%04x", c);
+                rl = 6;
+            } else {
+                tmp[0] = static_cast<char>(c);
+                tmp[1] = '\0';
+                rl = 1;
+            }
+            break;
+        }
+        if (o + rl >= cap) {
+            return 0;
+        }
+        memcpy(out + o, rep, rl);
+        o += rl;
+    }
+    if (cap) {
+        out[o] = '\0';
+    }
+    return o;
+}
+
 /*
  * Opens the chat request at the press and streams the note while it's
  * recorded, so only the last chunk goes out after the release. The length
@@ -1247,9 +1318,32 @@ static bool open_note(void)
     if (!s_turn.chat_id) {
         return false;
     }
-    s_turn.body_sent = sizeof(MUSE_HATCH_NOTE_HEAD) - 1;
-    if (!send_body(s_turn.chat_id, reinterpret_cast<const uint8_t *>(MUSE_HATCH_NOTE_HEAD), sizeof(MUSE_HATCH_NOTE_HEAD) - 1, false)) {
-        return false;
+    if (s_turn.judge && s_turn.note_msg[0]) {
+        /* The probe's head: MUSE_HATCH_NOTE_HEAD with the message
+         * filled in, byte-identical apart from that. */
+        static char head[2 * sizeof(s_turn.note_msg) + 256];
+        int n = snprintf(head, sizeof(head), "{\"message\":\"");
+        size_t esc = n > 0 ? json_escape(head + n, sizeof(head) - (size_t)n, s_turn.note_msg) : 0;
+        if (!esc) {
+            return false;
+        }
+        n += (int)esc;
+        n += snprintf(head + n, sizeof(head) - (size_t)n,
+                      "\",\"output_modality\":\"voice\",\"device\":\"" MUSE_CHAT_SPOKEN_DEVICE
+                      "\",\"items\":[{\"type\":\"file\",\"mime_type\":\"audio/wav\","
+                      "\"filename\":\"voice_note.wav\",\"data_base64\":\"");
+        if (n >= (int)sizeof(head)) {
+            return false;
+        }
+        s_turn.body_sent = (size_t)n;
+        if (!send_body(s_turn.chat_id, reinterpret_cast<const uint8_t *>(head), (size_t)n, false)) {
+            return false;
+        }
+    } else {
+        s_turn.body_sent = sizeof(MUSE_HATCH_NOTE_HEAD) - 1;
+        if (!send_body(s_turn.chat_id, reinterpret_cast<const uint8_t *>(MUSE_HATCH_NOTE_HEAD), sizeof(MUSE_HATCH_NOTE_HEAD) - 1, false)) {
+            return false;
+        }
     }
     muse_hatch_wav_header(s_turn.note, MIC_RATE);
     s_turn.note_len = MUSE_HATCH_WAV_HEADER;
@@ -1624,8 +1718,39 @@ static void release_held(void)
     int64_t t = now_us();
     bool settled = t - s_turn.last_content_us >= SETTLE_US &&
                    (s_turn.detached || !s_turn.agent_busy || t - s_turn.last_content_us >= BUSY_HOLD_US);
-    if (!settled && t - s_turn.held_since_us < HOLD_CAP_US) {
+    if (!settled && (s_turn.judge || t - s_turn.held_since_us < HOLD_CAP_US)) {
+        /* A judge probe never releases at the cap: its verdict must
+         * be made on the reply's true last message, and a message
+         * spoken early cannot be taken back if the sentinel is
+         * what arrives last. An unsettled probe instead ends by
+         * check_turn's silent judge timeout. */
         return;
+    }
+    if (s_turn.judge && s_turn.texts) {
+        /* The judge verdict, decided here — the one point that
+         * already chooses what a turn speaks — so a discarded
+         * probe's speech is never even fetched and there is no
+         * race with playback to win: the reply's last message is
+         * the sentinel, exactly (muse_wake_text_is_sentinel), or
+         * the probe was conversation and speaks as usual. */
+        const msg_t &lm = s_turn.msgs[last];
+        const char *full = s_turn.texts + last * TEXT_MAX;
+        /* The full stored text, and only when nothing was cut from
+         * it (lm.len counts every byte received; the slot holds a
+         * prefix once a message outgrows TEXT_MAX). Comparing a
+         * truncated copy could trim real content away and make
+         * what remains look like the sentinel — the discard must be exact. */
+        if ((size_t)lm.len == strlen(full) && muse_wake_text_is_sentinel(full)) {
+            for (int i = 0; i < s_turn.nmsgs; i++) {
+                if (s_turn.msgs[i].tts == TTS_HELD) {
+                    s_turn.msgs[i].tts = TTS_FINISHED;
+                }
+            }
+            s_turn.held_since_us = 0;
+            ESP_LOGI(TAG, "judge probe: the reply is the sentinel; discarding it silently");
+            emit(MUSE_HATCH_EV_DISCARDED, nullptr);
+            return;
+        }
     }
     for (int i = 0; i < last; i++) {
         msg_t &m = s_turn.msgs[i];
@@ -2339,6 +2464,13 @@ static void check_turn(void)
     if (!s_turn.nmsgs) {
         /* Muse says it's still on it: say so, and play its reply when it comes. */
         if (!text && s_turn.acked && s_turn.agent_busy && s_incoming_used && t - s_turn.chat_us > DETACH_US) {
+            if (s_turn.judge) {
+                /* A probe never announces itself and never waits
+                 * for a late reply: it just ends, silently. */
+                ESP_LOGI(TAG, "judge probe: no reply in time; ending it silently");
+                turn_done(false);
+                return;
+            }
             turn_detach();
             return;
         }
@@ -2359,8 +2491,9 @@ static void check_turn(void)
     }
     ESP_LOGI(TAG, "turn done: %d message(s) in %.1fs", s_turn.nmsgs, (t - s_turn.start_us) / 1e6);
     log_marks();
-    /* Still working (or told so): its next message comes in the background. */
-    bool more = !text && s_incoming_used && (s_turn.detached || s_turn.agent_busy);
+    /* Still working (or told so): its next message comes in the background.
+     * A judge probe is never armed: its late reply must not play either. */
+    bool more = !text && s_incoming_used && !s_turn.judge && (s_turn.detached || s_turn.agent_busy);
     turn_done(true);
     if (more) {
         pending_arm();
@@ -2865,6 +2998,12 @@ extern "C" bool muse_hatch_ready(void)
     return s_cmds && muse_hatch_configured() && muse_wifi_connected();
 }
 
+extern "C" void muse_hatch_turn_arm_judge(const char *note_message)
+{
+    strlcpy(s_arm_note_msg, note_message ? note_message : "", sizeof(s_arm_note_msg));
+    s_arm_judge.store(true);
+}
+
 extern "C" void muse_hatch_turn_begin(void)
 {
     uint32_t gen = ++s_gen;
@@ -2895,6 +3034,7 @@ extern "C" void muse_hatch_turn_end(void)
 
 extern "C" void muse_hatch_turn_cancel(void)
 {
+    s_arm_judge.store(false);   /* an abandoned turn leaves no arm behind */
     uint32_t gen = s_gen.load();
     ++s_gen;
     post(CMD_CANCEL, gen);

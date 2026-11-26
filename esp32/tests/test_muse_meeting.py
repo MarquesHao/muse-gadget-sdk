@@ -52,14 +52,16 @@ ROOT = Path(__file__).resolve().parents[1]
 MEETING_C = (ROOT / "components/muse/muse_meeting.c").read_text()
 MEETING_H = (ROOT / "components/muse/muse_meeting.h").read_text()
 VOICE_C = (ROOT / "components/muse/muse_voice.c").read_text()
+INPUT_C = (ROOT / "components/muse/muse_input.c").read_text()
+LANG_ZH_C = (ROOT / "components/muse/muse_lang_zh.c").read_text()
 OVERLAY = (ROOT / "devices/sdkconfig.muse-gadget-v1").read_text()
 
 # The assembled project guide is a frozen part of the Monday candidate:
 # pinning its exact bytes makes any accidental guide drift a test
 # failure instead of a silent firmware change. An intentional guide
 # edit updates these two constants in the same commit.
-GUIDE_ASSEMBLED_BYTES = 1989
-GUIDE_ASSEMBLED_SHA256 = "085250811e237e4f350da57db557cdd82d641c7df4e73a0d11a2046425d30519"
+GUIDE_ASSEMBLED_BYTES = 2041
+GUIDE_ASSEMBLED_SHA256 = "efced10c5d5543db48fbdbba6c1428cc6258602dcfd191583e9d7c49b00f95b2"
 
 
 def segment(source: str, start: str, end: str) -> str:
@@ -171,7 +173,12 @@ class SpaceGateTest(unittest.TestCase):
     def test_begin_refuses_below_reserve_plus_minimum(self):
         self.assertIn("free_bytes < MEET_RESERVE_BYTES + MEET_MIN_FREE_BLOCKS"
                       " * MUSE_MEETING_BLOCK_BYTES", BEGIN)
-        self.assertIn("return ESP_ERR_NO_MEM", BEGIN)
+        # The refusal is a full disk, and says so with its own code:
+        # it used to return ESP_ERR_NO_MEM, which the voice layer
+        # could not tell from a memory failure or a dead store, so a
+        # full disk reported as "storage unavailable".
+        self.assertIn("return MUSE_MEETING_ERR_FULL", BEGIN)
+        self.assertIn("#define MUSE_MEETING_ERR_FULL ESP_ERR_INVALID_SIZE", MEETING_H)
         self.assertEqual(define_int(MEETING_C, "MEET_RESERVE_BYTES"), 256 * 1024)
 
     def test_begin_reads_free_space_from_the_fat_driver(self):
@@ -352,10 +359,14 @@ class PowerLossSalvageTest(unittest.TestCase):
         self.assertIn("strcmp(path + 6, current) == 0", SALVAGE_ALL)
         self.assertIn("continue", SALVAGE_ALL)
 
-    def test_scan_walks_the_sequence_like_the_list(self):
-        self.assertIn('MEET_BASE "/MEET%04d.WAV"', SALVAGE_ALL)
-        self.assertIn("stat(path, &st) != 0", SALVAGE_ALL)
-        self.assertIn("break", SALVAGE_ALL)
+    def test_scan_walks_the_directory_like_the_list(self):
+        # Enumeration through the name matcher, not the sequence:
+        # a delete can leave a gap, and a gap-stopped scan would
+        # leave every orphan after it unrescued — the same defect
+        # the clear had (Codex review, 2026-11-20).
+        self.assertIn("opendir(MEET_BASE)", SALVAGE_ALL)
+        self.assertIn("meet_name_index(e->d_name, &idx)", SALVAGE_ALL)
+        self.assertIn("salvage_one(path, (long)st.st_size)", SALVAGE_ALL)
 
     def test_finalized_files_are_left_alone(self):
         # All three size fields non-zero means MSG_END (or a salvage)
@@ -429,10 +440,33 @@ class SessionPathTest(unittest.TestCase):
         self.assertIn("if (++blocks >= max_blocks)", SESSION)
         self.assertIn("full = true", SESSION)
         self.assertIn('"STORAGE FULL - SAVED %s"', SESSION)
+        # The saved-on-full hint is formatted through the language
+        # lookup, like captions are: set_hint() only ever sees the
+        # finished string, which no table entry could match, so
+        # without this the Chinese wording could never show.
+        self.assertIn('muse_lang_message("STORAGE FULL - SAVED %s")', SESSION)
+        self.assertIn('{ "STORAGE FULL - SAVED %s", "存储已满，已保存 %s" }', LANG_ZH_C)
 
-    def test_any_press_stops_and_no_epoch_can_veto_it(self):
-        self.assertIn("if (ev.type == MUSE_PTT_DOWN)", SESSION)
-        self.assertIn("stop_press = true", SESSION)
+    def test_a_full_disk_start_is_flagged_as_full_not_storage(self):
+        # meeting_start_failed words its report from these flags: a
+        # begin() that refused for space must arrive there as "full",
+        # and the stage allocation must not inherit a stale full flag.
+        self.assertIn("s_meet_err_full = berr == MUSE_MEETING_ERR_FULL", SESSION)
+        alloc = SESSION.index("if (!stage)")
+        block = SESSION[alloc:SESSION.index("return ESP_ERR_NO_MEM;", alloc)]
+        self.assertIn("s_meet_err_full = false", block)
+        self.assertIn('{ "MEETING STORAGE FULL", "会议存储已满" }', LANG_ZH_C)
+
+    def test_only_a_confirming_press_stops_and_no_epoch_can_veto_it(self):
+        # Hugh's flow (2026-11-22): a press stops the recording only
+        # while an end request from the screen is pending; a bare
+        # press earns the reminder caption instead. Still no epoch
+        # check: an epoch bumped by a full input queue must not leave
+        # a recording unstoppable once the user does confirm.
+        drain = SESSION[SESSION.index("while (xQueueReceive(s_queue, &ev, 0) == pdTRUE)"):]
+        self.assertIn("if (ev.type == MUSE_PTT_DOWN)", drain)
+        self.assertLess(drain.index("if (end_ask)"), drain.index("stop_press = true"))
+        self.assertIn('muse_state_set_caption("TAP END MEETING FIRST")', drain)
         self.assertNotIn("ev.epoch", SESSION)
         self.assertNotIn(".epoch ==", SESSION)
 
@@ -468,10 +502,11 @@ class SessionPathTest(unittest.TestCase):
 
 class StartFailurePolicyTest(unittest.TestCase):
     """The caller-side policy for a meeting that won't start (menu fix
-    round, 2026-11-18): transient failures retry quietly, a stuck one
-    reports as an expiring hint, and a mode switch dismisses it."""
+    round, 2026-11-18; starts became explicit in Hugh's flow,
+    2026-11-22): failed attempts are throttled, a stuck one reports
+    as an expiring hint, and a mode switch dismisses it."""
 
-    def test_transient_failures_retry_before_any_report(self):
+    def test_failed_attempts_are_throttled_before_any_report(self):
         self.assertIn("s_meet_tries >= MEET_RETRY_TRIES", START_FAILED)
         self.assertIn("s_meet_retry_at_us = esp_timer_get_time() + MEET_RETRY_DELAY_US", START_FAILED)
         task = VOICE_C[VOICE_C.index("static void voice_task("):]
@@ -480,9 +515,12 @@ class StartFailurePolicyTest(unittest.TestCase):
 
     def test_a_stuck_failure_reports_as_a_hint_never_a_caption(self):
         self.assertIn("muse_state_set_hint(msg)", START_FAILED)
-        # Only the stage allocation reports as memory: begin() returns
-        # NO_MEM for a full disk too, and that stays a storage report.
+        # Only the stage allocation reports as memory, and a full disk
+        # reports as full (its own begin() code since 2026-11-20): the
+        # three failure kinds word three different reports.
         self.assertIn('s_meet_err_oom ? "MEETING OUT OF MEMORY"', START_FAILED)
+        self.assertIn('s_meet_err_full ? "MEETING STORAGE FULL"', START_FAILED)
+        self.assertIn('"MEETING STORAGE UNAVAILABLE"', START_FAILED)
         self.assertNotIn('muse_state_set_caption("MEETING STORAGE UNAVAILABLE")', VOICE_C)
         self.assertNotIn('muse_state_set_caption("MEETING OUT OF MEMORY")', VOICE_C)
 
@@ -500,19 +538,147 @@ class StartFailurePolicyTest(unittest.TestCase):
         # the switch: the dismissal must not take it for a leftover.
         self.assertIn("s_last_gmode = muse_settings_gadget_mode();", SESSION)
 
-    def test_a_start_yields_to_a_queued_press(self):
-        # A press queued when a retry comes due is a re-arm request for
-        # the press path, not an instant stop for a fresh session.
+    def test_a_start_needs_an_explicit_request(self):
+        # Nothing starts on its own any more (Hugh's flow, 2026-11-22):
+        # the meeting branch runs a session only for a posted request
+        # or the press path's latch, and never consumes the queue
+        # itself — a queued press belongs to the press path.
         task = VOICE_C[VOICE_C.index("static void voice_task("):]
-        self.assertIn("xQueuePeek(s_queue, &peek, 0)", task)
-        self.assertIn("&& !press_queued", task)
+        branch = task[task.index("if (gmode == MUSE_GADGET_MODE_MEETING)"):]
+        branch = branch[:branch.index("idle_capture();")]
+        self.assertIn("muse_state_meeting_take_request()", branch)
+        self.assertIn("s_meet_start_req", branch)
+        self.assertNotIn("xQueuePeek", branch)
+        self.assertNotIn("press_queued", VOICE_C)
 
     def test_a_press_retries_a_latched_failure(self):
         task = VOICE_C[VOICE_C.index("static void voice_task("):]
         press = task[task.index("A press outside a running meeting session"):]
         self.assertIn("s_meet_failed = false", press)
-        self.assertIn('muse_state_set_hint("MEETING - STARTING")', press)
+        self.assertIn("s_meet_start_req = true", press)
+        self.assertNotIn('muse_state_set_hint("MEETING - STARTING")', press)
         self.assertNotIn('muse_state_set_caption("MEETING STORAGE UNAVAILABLE")', press)
+
+
+class MeetingEntryFlowTest(unittest.TestCase):
+    """Hugh's meeting entry flow (2026-11-22), replacing auto-start:
+    entering the mode only asks; the band's button or the top key
+    starts; ending takes the on-screen End meeting and then a
+    confirming press; afterwards the prompt is back for the next one.
+    The state channel is muse_state_meeting_*; the voice task owns
+    the transitions, the UI only publishes requests."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.task = VOICE_C[VOICE_C.index("static void voice_task("):]
+        cls.state_c = (ROOT / "components/muse/muse_state.c").read_text()
+        cls.state_h = (ROOT / "components/muse/muse_state.h").read_text()
+        cls.ui_c = (ROOT / "components/muse/muse_ui.c").read_text()
+
+    def test_state_channel_exists_and_take_clears(self):
+        for name in ("MUSE_MEET_UI_ASK", "MUSE_MEET_UI_RECORDING", "MUSE_MEET_UI_CONFIRM",
+                     "MUSE_MEET_REQ_START", "MUSE_MEET_REQ_END_ASK", "MUSE_MEET_REQ_END_CANCEL"):
+            self.assertIn(name, self.state_h)
+        take = segment(self.state_c, "int muse_state_meeting_take_request(void)",
+                       "\n}\n")
+        self.assertIn("s_meeting_req = MUSE_MEET_REQ_NONE", take)
+
+    def test_entering_the_mode_only_asks(self):
+        branch = self.task[self.task.index("if (gmode == MUSE_GADGET_MODE_MEETING)"):]
+        branch = branch[:branch.index("idle_capture();")]
+        self.assertIn("muse_state_meeting_set_ui(MUSE_MEET_UI_ASK)", branch)
+        # A session call exists in the branch, but only behind the
+        # explicit-start gate.
+        gate = branch.index("bool start = ")
+        call = branch.index("meeting_session()")
+        self.assertLess(gate, call)
+
+    def test_leaving_the_mode_clears_the_flow(self):
+        branch = self.task[self.task.index("if (gmode == MUSE_GADGET_MODE_MEETING)"):]
+        self.assertIn("muse_state_meeting_set_ui(MUSE_MEET_UI_NONE)", branch)
+
+    def test_session_publishes_recording_and_returns_to_ask(self):
+        self.assertIn("muse_state_meeting_set_ui(MUSE_MEET_UI_RECORDING)", SESSION)
+        branch = self.task[self.task.index("if (gmode == MUSE_GADGET_MODE_MEETING)"):]
+        self.assertIn("? MUSE_MEET_UI_ASK", branch)
+
+    def test_end_ask_confirm_and_lapse(self):
+        self.assertIn("req == MUSE_MEET_REQ_END_ASK", SESSION)
+        self.assertIn("muse_state_meeting_set_ui(MUSE_MEET_UI_CONFIRM)", SESSION)
+        self.assertIn('muse_state_set_caption("PRESS TOP KEY TO END")', SESSION)
+        self.assertIn('{ "PRESS TOP KEY TO END", "按顶部键确认结束" }', LANG_ZH_C)
+        # Unconfirmed, the prompt lapses and the recording goes on.
+        self.assertIn("esp_timer_get_time() >= end_deadline_us", SESSION)
+        self.assertIn("req == MUSE_MEET_REQ_END_CANCEL", SESSION)
+
+    def test_bare_press_nags_instead_of_stopping(self):
+        self.assertIn("nag_until_us = esp_timer_get_time() + MEET_NAG_US", SESSION)
+        self.assertIn('{ "TAP END MEETING FIRST", "先点屏幕上的结束会议" }', LANG_ZH_C)
+
+    def test_band_button_posts_the_three_requests(self):
+        handler = segment(self.ui_c, "static void on_meet_btn(", "\n}\n")
+        self.assertIn("MUSE_MEET_REQ_START", handler)
+        self.assertIn("MUSE_MEET_REQ_END_ASK", handler)
+        self.assertIn("MUSE_MEET_REQ_END_CANCEL", handler)
+        self.assertIn("lv_obj_add_event_cb(s_meet_btn, on_meet_btn, LV_EVENT_CLICKED, NULL)",
+                      self.ui_c)
+        # The button stands alone inside the band, clear of the page
+        # dots down at the bottom arc (1122i): TOP_MID +76 in band
+        # coords puts its lower edge above the dots' row.
+        self.assertIn("lv_obj_align(s_meet_btn, LV_ALIGN_TOP_MID, 0, 76)", self.ui_c)
+        # Nothing overlaps the dots any more, so the band update no
+        # longer touches them (the 1122h hide-while-up rule is gone).
+        update = segment(self.ui_c, "static void meeting_band_update(", "\n}\n")
+        self.assertNotIn("s_dots", update)
+
+    def test_ask_prompt_lives_in_the_band(self):
+        update = segment(self.ui_c, "static void meeting_band_update(", "\n}\n")
+        self.assertIn("MUSE_MEET_UI_ASK", update)
+        self.assertIn("要开始会议记录吗？", update)
+        self.assertIn("开始会议记录", self.ui_c)
+        self.assertIn("结束会议", self.ui_c)
+
+    def test_leaving_meeting_takes_the_ask_prompt_down(self):
+        # Hugh (2026-11-24): switching from Meeting back to Voice
+        # talk left "Start meeting recording?" on the face. The
+        # take-down sat in a tail branch that read s_meet_prompt
+        # after the transition block had already cleared it, so it
+        # never fired. It now runs inside the transition, guarded by
+        # the still-set flag, before the flag is cleared — and the
+        # dead tail branch is gone.
+        update = segment(self.ui_c, "static void meeting_band_update(", "\n}\n")
+        transition = segment(update, "if (ms != s_meet_shown)", "\n    }\n")
+        self.assertIn("ms == MUSE_MEET_UI_NONE && s_meet_prompt && !text_up", transition)
+        self.assertIn('lv_label_set_text(s_caption_lbl, "")', transition)
+        self.assertIn("lv_obj_add_flag(s_dialog, LV_OBJ_FLAG_HIDDEN)", transition)
+        self.assertLess(transition.index("lv_obj_add_flag(s_dialog, LV_OBJ_FLAG_HIDDEN)"),
+                        transition.index("s_meet_prompt = false"))
+        self.assertNotIn("else if (ms == MUSE_MEET_UI_NONE", update)
+
+    def test_entering_meeting_returns_to_the_face(self):
+        tick = segment(self.ui_c, "static void update_status(", "\nstatic void boot_hint_tick")
+        self.assertIn("gmode_now == MUSE_GADGET_MODE_MEETING", tick)
+        self.assertIn("lv_tileview_set_tile(s_tv, s_face, LV_ANIM_OFF)", tick)
+        self.assertIn("meeting_band_update(caption)", tick)
+
+    def test_console_can_stand_in_for_the_button(self):
+        self.assertIn('!strcmp(line, "meet.start")', INPUT_C)
+        self.assertIn('!strcmp(line, "meet.end")', INPUT_C)
+        self.assertIn("MUSE_MEET_REQ_END_ASK", INPUT_C)
+
+    def test_bench_handles_drive_the_real_settings(self):
+        # 1123i bench handles, same pattern as set.bright/set.sleep:
+        # the real NVS-backed setters the fingers drive, so the
+        # speaker/volume sync is provable hands-free — plus the
+        # band-state probe the prompt check reads.
+        self.assertIn('!strncmp(line, "set.speaker=", 12)', INPUT_C)
+        self.assertIn("muse_settings_set_speaker_on(true)", INPUT_C)
+        self.assertIn("muse_settings_set_speaker_on(false)", INPUT_C)
+        self.assertIn('!strncmp(line, "set.vol=", 8)', INPUT_C)
+        self.assertIn("muse_settings_set_volume(atoi(line + 8))", INPUT_C)
+        self.assertIn('!strcmp(line, "ui.band")', INPUT_C)
+        self.assertIn("muse_ui_bench_band()", INPUT_C)
+        self.assertIn("muse_ui_bench_band(void)", self.ui_c)
 
 
 class InitRetryTest(unittest.TestCase):
@@ -538,9 +704,23 @@ class InitRetryTest(unittest.TestCase):
         for handle in ("s_wq", "s_freeq", "s_done"):
             self.assertIn(f"{handle} = NULL", SETUP_UNDO)
         self.assertIn("heap_caps_free(pool)", SETUP_UNDO)
-        # Both failure exits of setup() (allocations, writer creation)
-        # undo before returning NO_MEM.
-        self.assertEqual(SETUP.count("setup_undo(pool)"), 2)
+        # Every failure exit of setup() (allocations, a short pool,
+        # writer creation) undoes before returning NO_MEM.
+        self.assertEqual(SETUP.count("setup_undo(pool)"), 3)
+
+    def test_pool_is_claimed_a_block_at_a_time(self):
+        # 1123o boot-reserve round: the one 24 KB contiguous claim
+        # failed NO_MEM in the fragmented steady state (largest
+        # run 12–18 KB) although tens of KB were free in pieces.
+        # Blocks travel by pointer, so claim them one by one —
+        # and a short pool must fail the setup, never quietly
+        # queue fewer blocks than MEET_POOL_BLOCKS.
+        self.assertNotIn("heap_caps_malloc(MEET_POOL_BLOCKS * sizeof(meet_blk_t)",
+                         SETUP)
+        self.assertIn("heap_caps_malloc(sizeof(meet_blk_t), MALLOC_CAP_SPIRAM)",
+                      SETUP)
+        self.assertIn("uxQueueMessagesWaiting(s_freeq) != MEET_POOL_BLOCKS",
+                      SETUP)
 
     def test_writer_task_keeps_its_internal_stack(self):
         # V1.1 lesson: the writer stack stays in internal RAM (safe
@@ -588,6 +768,186 @@ class ConsoleGuardTest(unittest.TestCase):
         self.assertIn("index < 1 || index > 9999", dump)
 
 
+class DeletePathTest(unittest.TestCase):
+    """Deleting recordings (2026-11-20): recordings used to be
+    write-only — no API, no console command, no menu path could remove
+    one, so the ~26 minutes of storage filled for good. The delete
+    entry points keep the module's disciplines: the index is the only
+    name a caller can express, the unlink runs on the writer task, and
+    a recording in progress refuses."""
+
+    def test_the_api_is_declared_with_the_modules_index(self):
+        self.assertIn("esp_err_t muse_meeting_delete(int index)", MEETING_H)
+        self.assertIn("esp_err_t muse_meeting_clear(int *deleted_out)", MEETING_H)
+        self.assertIn("void muse_meeting_console_delete(int index)", MEETING_H)
+        self.assertIn("void muse_meeting_console_clear(void)", MEETING_H)
+
+    def test_the_unlink_runs_on_the_writer_task(self):
+        # A delete changes the FAT — a flash write — so, like the
+        # free-space query (MSG_SPACE), it is a writer message with
+        # the s_done handshake, never a remove() on the asking task:
+        # the console side of the module contains no unlink at all.
+        asking = MEETING_C[MEETING_C.index("static esp_err_t delete_handshake("):]
+        self.assertNotIn("remove(", asking)
+        self.assertNotIn("unlink(", asking)
+        self.assertIn("delete_handshake(MSG_DELETE, index, NULL)", asking)
+        self.assertIn("delete_handshake(MSG_CLEAR, 0, deleted_out)", asking)
+        one = segment(WRITER, "m.kind == MSG_DELETE", "} else if (m.kind == MSG_CLEAR)")
+        self.assertIn('MEET_BASE "/MEET%04d.WAV", m.index', one)
+        self.assertIn("remove(path)", one)
+
+    def test_only_recording_names_can_be_built(self):
+        # The delete branch builds its path from the index alone.
+        # The clear branch enumerates the directory and removes only
+        # entries the recording-name matcher accepts — it first
+        # walked the sequence like the old list, but one delete
+        # leaves a gap, and a gap-stopped clear reported success
+        # while later recordings stayed behind, invisible to the
+        # list as well (Codex review, 2026-11-20). Frame assets have
+        # no name in the matcher's shape, so they are unreachable.
+        clear = segment(WRITER, "m.kind == MSG_CLEAR", "} else {   /* MSG_END */")
+        self.assertIn("opendir(MEET_BASE)", clear)
+        self.assertIn("meet_name_index(e->d_name, &idx)", clear)
+        self.assertIn("remove(victim)", clear)
+        self.assertIn("s_del_count++", clear)
+        self.assertNotIn('MEET%04d.WAV", i', clear)
+
+    def test_the_open_file_is_refused_twice(self):
+        # The API refuses while a recording is armed (under s_lock,
+        # where begin() arms it), and the writer refuses its own open
+        # file again when the message lands: a begin() racing the
+        # delete cannot lose the recording it is starting.
+        prepare = segment(MEETING_C, "static esp_err_t delete_prepare(void)",
+                          "\nesp_err_t muse_meeting_delete(")
+        self.assertIn("s_recording", prepare)
+        self.assertIn("ESP_ERR_INVALID_STATE", prepare)
+        one = segment(WRITER, "m.kind == MSG_DELETE", "} else if (m.kind == MSG_CLEAR)")
+        self.assertIn("s_fp && !strcmp(path, s_fp_path)", one)
+        clear = segment(WRITER, "m.kind == MSG_CLEAR", "} else {   /* MSG_END */")
+        self.assertIn("s_fp && !strcmp(path, s_fp_path)", clear)
+
+    def test_delete_index_is_bounded_like_dumps(self):
+        delete = segment(MEETING_C, "esp_err_t muse_meeting_delete(int index)",
+                         "\nesp_err_t muse_meeting_clear(")
+        self.assertIn("index < 1 || index > 9999", delete)
+        self.assertIn("ESP_ERR_INVALID_ARG", delete)
+
+    def test_console_commands_dispatch(self):
+        self.assertIn('!strncmp(line, "meet.del=", 9)', INPUT_C)
+        # The destructive command parses strictly: atoi("1junk")
+        # would silently delete MEET0001.WAV (Codex review,
+        # 2026-11-20), and even strtol accepts "+1" and leading
+        # spaces — so the argument is checked digit by digit.
+        self.assertIn("arg[i] < '0' || arg[i] > '9'", INPUT_C)
+        self.assertIn("v > 9999", INPUT_C)
+        self.assertNotIn("muse_meeting_console_delete(atoi", INPUT_C)
+        self.assertNotIn("strtol(arg", INPUT_C)
+        self.assertIn('!strcmp(line, "meet.clear")', INPUT_C)
+        self.assertIn("muse_meeting_console_clear()", INPUT_C)
+        # The number means the same recording as in list and dump:
+        # the deleted report names it with the same pattern.
+        self.assertIn('@meet.deleted {\\"name\\":\\"MEET%04d.WAV\\"}', MEETING_C)
+        self.assertIn('@meet.cleared {\\"count\\":%d}', MEETING_C)
+
+    def test_deletes_have_their_own_completion_channel(self):
+        # s_done / s_op_err belong to the voice path: begin, space
+        # and end wait there from the one voice task, sequentially.
+        # A console delete on the same semaphore could have its ack
+        # stolen by a begin() — begin would read the delete's result
+        # while its own BEGIN still sat queued behind the delete,
+        # and the writer would open a file nobody is recording to
+        # (Codex review, 2026-11-20). Deletes ack on s_del_done and
+        # report in s_del_err instead.
+        self.assertIn("static SemaphoreHandle_t s_del_done", MEETING_C)
+        self.assertIn("static volatile esp_err_t s_del_err", MEETING_C)
+        one = segment(WRITER, "m.kind == MSG_DELETE", "} else if (m.kind == MSG_CLEAR)")
+        clear = segment(WRITER, "m.kind == MSG_CLEAR", "} else {   /* MSG_END */")
+        for branch in (one, clear):
+            self.assertIn("xSemaphoreGive(s_del_done)", branch)
+            self.assertNotIn("xSemaphoreGive(s_done)", branch)
+            self.assertIn("s_del_err", branch)
+        shake = segment(MEETING_C, "static esp_err_t delete_handshake(",
+                        "\n/* The delete entry points")
+        self.assertIn("return s_del_err", shake)
+        # Completions are matched by seq: a delete that was already
+        # executing when its caller timed out still acks, and the
+        # next caller must not read that ack as its own result.
+        self.assertIn("s_del_ack_seq == seq", shake)
+        for branch in (one, clear):
+            self.assertIn("s_del_ack_seq = m.seq", branch)
+
+    def test_a_timed_out_delete_never_executes_late(self):
+        # The message carries the caller's deadline; a writer that
+        # only reaches it afterwards drops it unexecuted and
+        # unacked, so a delete reported as timed out cannot change
+        # the store afterwards.
+        self.assertIn("int64_t deadline_us", MEETING_C)
+        # One 10 s envelope covers queueing and waiting together.
+        self.assertIn("int64_t deadline = esp_timer_get_time() + 10000000", MEETING_C)
+        self.assertIn(".deadline_us = deadline", MEETING_C)
+        for marker in ("m.kind == MSG_DELETE", "m.kind == MSG_CLEAR"):
+            branch = segment(WRITER, marker, "xSemaphoreGive(s_del_done)")
+            self.assertIn("esp_timer_get_time() > m.deadline_us", branch)
+        # Queueing is part of the call's budget, not portMAX_DELAY.
+        shake = segment(MEETING_C, "static esp_err_t delete_handshake(",
+                        "\n/* The delete entry points")
+        self.assertIn("pdMS_TO_TICKS(2000)", shake)
+
+    def test_only_a_missing_file_is_no_such_recording(self):
+        one = segment(WRITER, "m.kind == MSG_DELETE", "} else if (m.kind == MSG_CLEAR)")
+        self.assertIn("errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL", one)
+
+    def test_the_name_matcher_accepts_recordings_only(self):
+        matcher = segment(MEETING_C, "static bool meet_name_index(", "\nstatic void writer_task(")
+        self.assertIn("strlen(name) != 12", matcher)
+        self.assertIn('memcmp(name, "MEET", 4)', matcher)
+        self.assertIn('memcmp(name + 8, ".WAV", 4)', matcher)
+
+    def test_a_partial_clear_reports_how_far_it_got(self):
+        self.assertIn("after %d deleted", MEETING_C)
+
+    def test_scans_require_regular_files_and_honest_reads(self):
+        # The name matcher matches names only: a directory called
+        # MEET0001.WAV is not a recording, and no scan may touch or
+        # present it as one. And readdir's NULL means EOF *or* a
+        # read failure — a failed scan must not ack success over
+        # files still present (Codex re-review, 2026-11-20).
+        one = segment(WRITER, "m.kind == MSG_DELETE", "} else if (m.kind == MSG_CLEAR)")
+        clear = segment(WRITER, "m.kind == MSG_CLEAR", "} else {   /* MSG_END */")
+        self.assertIn("!S_ISREG(st.st_mode)", one)
+        self.assertIn("!S_ISREG(vst.st_mode)", clear)
+        self.assertIn("read_err", clear)
+        self.assertIn("!S_ISREG(st.st_mode)", SALVAGE_ALL)
+        lst = segment(MEETING_C, "void muse_meeting_console_list(void)",
+                      "\nbool muse_meeting_console_dump(")
+        self.assertIn("!S_ISREG(st.st_mode)", lst)
+        self.assertIn("errno != 0", lst)
+
+    def test_the_full_code_cannot_come_from_the_fat_stack(self):
+        # MUSE_MEETING_ERR_FULL aliases ESP_ERR_INVALID_SIZE, which
+        # the wear-levelling block-device layer can return: begin()
+        # maps that code to ESP_FAIL at both FAT-stack seams (mount
+        # result, space-query result), so only the space gate itself
+        # can produce the full report.
+        self.assertIn("err == MUSE_MEETING_ERR_FULL ? ESP_FAIL : err", BEGIN)
+        self.assertIn("s_op_err == MUSE_MEETING_ERR_FULL ? ESP_FAIL : s_op_err", BEGIN)
+
+
+class ListEnumerationTest(unittest.TestCase):
+    """The console list enumerates the directory through the same
+    name matcher as clear and salvage: with sequence scanning, one
+    deleted recording hid every later one from the list, so an
+    operator could read count=0 on a store that still held files."""
+
+    def test_the_list_enumerates_and_sorts(self):
+        lst = segment(MEETING_C, "void muse_meeting_console_list(void)",
+                      "\nbool muse_meeting_console_dump(")
+        self.assertIn("opendir(MEET_BASE)", lst)
+        self.assertIn("meet_name_index(e->d_name, &idx)", lst)
+        self.assertIn("idxs[at] = idx", lst)
+        self.assertIn("@meet.list_end", lst)
+
+
 def assemble(out: Path, guide: str | None) -> subprocess.CompletedProcess:
     defines = [f"-DCONFIG_MUSE_DEVICE_GUIDE={guide}"] if guide else []
     return subprocess.run(
@@ -626,8 +986,8 @@ class DeviceGuideAssemblyTest(unittest.TestCase):
             text = out.read_text()
             self.assertTrue(text.startswith("# Muse desk gadget (project build)"))
             self.assertNotIn("<!--", text)  # license comment stripped
-            for phrase in ("two buttons", "Voice call", "Text replies", "Meeting",
-                           "starts recording the room at once", "stored only on the gadget",
+            for phrase in ("two buttons", "Voice talk", "Text replies", "Meeting",
+                           "nothing records until the owner taps", "stored only on the gadget",
                            "nothing is uploaded", "quick settings", "swiping right", "volume"):
                 self.assertIn(phrase, text)
 

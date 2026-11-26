@@ -263,9 +263,17 @@ void muse_state_set_as_if_battery(bool on)
     }
 }
 
+static volatile uint32_t s_poke_count;
+
 void muse_state_poke(void)
 {
     s_last_poke_us = esp_timer_get_time();
+    s_poke_count++;
+}
+
+uint32_t muse_state_poke_count(void)
+{
+    return s_poke_count;
 }
 
 float muse_state_idle_secs(void)
@@ -328,4 +336,62 @@ void muse_state_set_recording(bool on)
 bool muse_state_recording(void)
 {
     return s_recording;
+}
+
+static volatile bool s_standby;
+
+void muse_state_set_standby(bool on)
+{
+    s_standby = on;
+}
+
+bool muse_state_standby(void)
+{
+    return s_standby;
+}
+
+/* "Standby now" (the Sleep page's preview button): a one-shot
+ * request from the UI to the input task, which consumes it in
+ * check_sleep and forces the standby decider on. Written by the UI
+ * task, read-and-cleared by the input task. */
+static volatile bool s_standby_now_req;
+
+void muse_state_request_standby_now(void)
+{
+    s_standby_now_req = true;
+}
+
+bool muse_state_take_standby_now(void)
+{
+    bool req = s_standby_now_req;
+    s_standby_now_req = false;
+    return req;
+}
+
+/* Meeting entry flow state: written by the voice task, read by the UI
+ * task; requests go the other way. Plain volatile ints are enough —
+ * each side has a single writer and the values are small enums. */
+static volatile int s_meeting_ui = MUSE_MEET_UI_NONE;
+static volatile int s_meeting_req = MUSE_MEET_REQ_NONE;
+
+void muse_state_meeting_set_ui(int state)
+{
+    s_meeting_ui = state;
+}
+
+int muse_state_meeting_ui(void)
+{
+    return s_meeting_ui;
+}
+
+void muse_state_meeting_request(int req)
+{
+    s_meeting_req = req;
+}
+
+int muse_state_meeting_take_request(void)
+{
+    int req = s_meeting_req;
+    s_meeting_req = MUSE_MEET_REQ_NONE;
+    return req;
 }

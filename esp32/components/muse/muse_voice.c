@@ -36,10 +36,15 @@
 #include "muse_board.h"
 #include "muse_chat.h"
 #include "muse_input.h"
+#include "muse_lang.h"
 #include "muse_meeting.h"
 #include "muse_mem.h"
 #include "muse_settings.h"
 #include "muse_state.h"
+#if CONFIG_MUSE_WAKE
+#include "muse_wake.h"
+#endif
+#include "muse_wake_core.h"   /* the judge sentinel: hatch_reply_impl judges by it in every build */
 #include "muse_wifi.h"
 #if CONFIG_MUSE_REALTIME_VOICE
 #include "muse_voice_call.h"
@@ -94,6 +99,7 @@ static volatile bool s_monitor;
 static volatile float s_monitor_db = -100.0f;
 static volatile bool s_chirp;
 static volatile bool s_loopback;
+static volatile int s_raw_capture;   /* seconds requested, 0 = none */
 static volatile bool s_mp3test;
 static atomic_int s_call_view;
 static atomic_bool s_ptt_call;
@@ -255,6 +261,13 @@ static void idle_capture(void)
         s_settle--;
         return;
     }
+#if CONFIG_MUSE_WAKE
+    /* The wake detector's tap: only chunks that pass the settle
+     * gate are offered, so the tail of the gadget's own speech
+     * never reaches it. The module itself decides whether the
+     * listening gate is open; shut, this is one volatile read. */
+    muse_wake_offer(s_chunk, MUSE_AUDIO_CHUNK);
+#endif
     pre_put_preroll();
 }
 
@@ -456,13 +469,30 @@ static void go_idle(const char *caption);
  * Plays Hatch's reply as it arrives, with its text as the caption. Returns
  * true if interrupted by a new press. *delivered: the VM has the note.
  * incoming: a reply to an earlier request, which nobody pressed for.
+ *
+ * judge (a seamless-wake probe turn, CONFIG_MUSE_WAKE builds): the
+ * turn may not make a sound — and may not show the reply or the
+ * transcript — until the reply itself clears it. The session
+ * discards a sentinel reply before any speech is queued and says
+ * so (MUSE_HATCH_EV_DISCARDED); the first reply audio to arrive
+ * is the other verdict, and from there the turn is an ordinary
+ * conversation. A probe whose turn ends with no audio and no
+ * discard is judged by its reply text after all (the paths where
+ * nothing is ever queued: speaker off, say). *discarded reports
+ * the silent outcomes so the caller can put the gadget back
+ * exactly as it was.
  */
-static bool hatch_reply(bool *delivered, bool incoming)
+static bool hatch_reply_impl(bool *delivered, bool incoming, bool judge, bool *discarded)
 {
+    if (discarded) {
+        *discarded = false;
+    }
+    bool verdict_speak = !judge;
     muse_state_set_progress(0); /* Recording progress must not carry into the reply. */
     muse_state_set_mode(MUSE_MODE_THINKING);
-    /* Until there's a transcript or reply; a late reply has no note to send. */
-    muse_state_set_caption(incoming ? "MUSE HAS AN ANSWER" : "SENDING VOICE NOTE");
+    /* Until there's a transcript or reply; a late reply has no note to send.
+     * A probe shows nothing while it is being judged. */
+    muse_state_set_caption(judge ? "" : incoming ? "MUSE HAS AN ANSWER" : "SENDING VOICE NOTE");
     EXT_RAM_BSS_ATTR static int16_t buf[MUSE_AUDIO_CHUNK];   /* PSRAM: see s_chunk */
     static const int16_t silence[MUSE_AUDIO_CHUNK];
     char text[96];
@@ -481,13 +511,13 @@ static bool hatch_reply(bool *delivered, bool incoming)
         while ((ev = muse_hatch_turn_event(text, sizeof(text))) != MUSE_HATCH_EV_NONE) {
             switch (ev) {
             case MUSE_HATCH_EV_HEARD:
-                if (!speaking && !replied) {
+                if (!speaking && !replied && verdict_speak) {
                     muse_state_set_caption("\"%s\"", text);
                 }
                 break;
             case MUSE_HATCH_EV_SENT:
                 *delivered = true;
-                if (!speaking && !replied) {
+                if (!speaking && !replied && verdict_speak) {
                     muse_state_set_caption("NOTE SENT - WAITING FOR MUSE");
                 }
                 break;
@@ -495,10 +525,21 @@ static bool hatch_reply(bool *delivered, bool incoming)
                 replied = *delivered = true;
                 /* Once speech starts, the caption follows it. The event only
                  * has room for the page's start; the page itself comes below. */
-                if (!speaking && !muse_hatch_turn_caption(played, page, sizeof(page))) {
+                if (!speaking && verdict_speak && !muse_hatch_turn_caption(played, page, sizeof(page))) {
                     muse_state_set_caption("%s", text);
                 }
                 break;
+            case MUSE_HATCH_EV_DISCARDED:
+                /* The probe was not for the gadget: the session
+                 * never queued its reply. End the turn without a
+                 * sound, a caption or a trace on the face. */
+                if (discarded) {
+                    *discarded = true;
+                }
+                muse_hatch_turn_cancel();
+                muse_state_set_level(0);
+                muse_state_set_progress(0);
+                return false;
             case MUSE_HATCH_EV_DONE:
                 done = *delivered = true;
                 strlcpy(incomplete, text, sizeof(incomplete));
@@ -506,6 +547,16 @@ static bool hatch_reply(bool *delivered, bool incoming)
             case MUSE_HATCH_EV_ERROR:
                 ESP_LOGW(TAG, "muse: %s", text);
                 muse_state_set_level(0);
+                if (judge) {
+                    /* A failed probe leaves no trace on the face
+                     * either: the log has the error, the room hears
+                     * and sees nothing. */
+                    if (discarded) {
+                        *discarded = true;
+                    }
+                    muse_state_set_progress(0);
+                    return false;
+                }
                 go_idle(text);
                 return false;
             default:
@@ -521,6 +572,7 @@ static bool hatch_reply(bool *delivered, bool incoming)
         }
         size_t n = muse_hatch_turn_read(buf, MUSE_AUDIO_CHUNK, speaking || done ? 0 : 20);
         if (n) {
+            verdict_speak = true;   /* reply audio exists: a probe was conversation after all */
             if (!speaking) {
                 speaking = true;
                 muse_state_set_mode(MUSE_MODE_SPEAKING);
@@ -530,6 +582,20 @@ static bool hatch_reply(bool *delivered, bool incoming)
             muse_audio_write(buf, n);
             played += n;
         } else if (done) {
+            if (judge && !verdict_speak &&
+                muse_hatch_turn_caption(0, page, sizeof(page)) &&
+                muse_wake_text_is_sentinel(page)) {
+                /* Nothing was ever queued to play (speaker off, say)
+                 * and no DISCARDED came: judge the reply by its text.
+                 * It is the sentinel — the probe ends as silently as
+                 * the session's own discard would have ended it. */
+                if (discarded) {
+                    *discarded = true;
+                }
+                muse_state_set_level(0);
+                muse_state_set_progress(0);
+                return false;
+            }
             muse_state_set_progress(!incomplete[0] && played ? 1 : 0);
             ESP_LOGI(TAG, "reply progress: %s", incomplete[0] ? "incomplete" : "complete");
             break;
@@ -558,8 +624,9 @@ static bool hatch_reply(bool *delivered, bool incoming)
                          message, percent, (double)played / MUSE_AUDIO_RATE);
             }
         }
-        /* The page being said, or before the speech the reply's opening page. */
-        if ((speaking || replied) && muse_hatch_turn_caption(played, page, sizeof(page))) {
+        /* The page being said, or before the speech the reply's opening page.
+         * A probe being judged shows nothing until the verdict is speak. */
+        if ((speaking || (replied && verdict_speak)) && muse_hatch_turn_caption(played, page, sizeof(page))) {
             muse_state_set_caption("%s", page);
         }
     }
@@ -568,6 +635,15 @@ static bool hatch_reply(bool *delivered, bool incoming)
              (esp_timer_get_time() - t0) / 1e6);
     if (incomplete[0]) {
         ESP_LOGW(TAG, "muse: %s", incomplete);
+        if (judge && !verdict_speak) {
+            /* The probe's turn ended without a verdict (a slow
+             * reply the session ended silently, say): stay silent. */
+            if (discarded) {
+                *discarded = true;
+            }
+            muse_state_set_level(0);
+            return false;
+        }
         go_idle(incomplete);
         return false;
     }
@@ -590,6 +666,11 @@ static bool hatch_reply(bool *delivered, bool incoming)
         }
     }
     return false;
+}
+
+static bool hatch_reply(bool *delivered, bool incoming)
+{
+    return hatch_reply_impl(delivered, incoming, false, NULL);
 }
 
 static void go_idle(const char *caption)
@@ -1025,6 +1106,277 @@ static bool finish_note(void)
     return hatch_reply(&delivered, false);
 }
 
+static bool can_record(void);
+static void note_toggled(bool on);
+
+#if CONFIG_MUSE_WAKE
+typedef enum {
+    WAKE_REC_OK,        /* speech heard and ended (quiet, press, or the cap) */
+    WAKE_REC_NOSPEECH,  /* nobody said anything: discard locally, send nothing */
+    WAKE_REC_GAVEUP,    /* Hatch failed the live turn midway */
+    WAKE_REC_ERROR,     /* capture failed, or Hatch failed with no kept note */
+    WAKE_REC_CANCELLED, /* a press before any speech: the owner cancelled
+                         * on purpose — discarded like NOSPEECH, but the
+                         * wake_turn flashes a hint so the press is seen */
+} wake_rec_result_t;
+
+/*
+ * record() with a wake turn's endings. No press starts it, so the
+ * sentence after the wake word is ended by the room going quiet
+ * (muse_wake_vad), by a press (the owner taking over: what was
+ * heard goes out, like a release) or by the same MAX_FRAMES cap.
+ * A press before anything was heard is a cancel, not a send:
+ * WAKE_REC_CANCELLED, discarded like NOSPEECH but hinted.
+ * The capture and streaming machinery is record()'s own, unchanged.
+ * A judge probe's transcript is not captioned while it records:
+ * the words are not known to be the owner's yet.
+ */
+static wake_rec_result_t record_wake(bool judge)
+{
+    muse_state_set_mode(MUSE_MODE_LISTENING);
+    muse_state_set_progress(0);
+    s_rec_n = s_sent = 0;
+    s_live = s_tried = false;
+    if (!s_rec || (muse_hatch_ready() && !s_held_count)) {
+        go_live();
+    }
+    muse_state_set_caption(s_live ? "LISTENING..." : "RECORDING...");
+    bool heard = false, ok = true;
+    bool gave_up = false;   /* Hatch failed this turn: a press would keep the note */
+    char text[96];
+    rec_stats_t st = { 0 };
+
+    size_t n = s_pre_fill * MUSE_AUDIO_CHUNK;
+    take_pre(&st, MUSE_LOW_MEM ? PRE_CHUNKS : s_pre_fill);
+    muse_wake_vad_t vad;
+    muse_wake_vad_reset(&vad);
+    size_t stop_at = MAX_FRAMES;
+    bool stop_tail = false;
+    wake_rec_result_t result = WAKE_REC_OK;
+    while (n + MUSE_AUDIO_CHUNK <= stop_at) {
+        if (muse_audio_read(s_chunk, MUSE_AUDIO_CHUNK) != ESP_OK) {
+            ok = false;
+            break;
+        }
+        muse_state_set_level(muse_audio_level(s_chunk, MUSE_AUDIO_CHUNK));
+        take(&st, s_chunk);
+        muse_hatch_ev_t ev;
+        while (s_live && (ev = muse_hatch_turn_event(text, sizeof(text))) != MUSE_HATCH_EV_NONE) {
+            if (ev == MUSE_HATCH_EV_HEARD && text[0]) {
+                heard = true;
+                if (!judge) {
+                    muse_state_set_caption("%s", text);
+                }
+            } else if (ev == MUSE_HATCH_EV_ERROR) {
+                ESP_LOGW(TAG, "muse: %s", text);
+                muse_hatch_turn_cancel();
+                s_live = false;
+                gave_up = true;
+                if (!s_rec) {
+                    ok = false;
+                    muse_state_set_caption("%s", text);
+                }
+            }
+        }
+        n += MUSE_AUDIO_CHUNK;
+        bool tick = n % (MUSE_AUDIO_CHUNK * 5) == 0;
+        if (tick && s_rec && !s_live && !gave_up && !s_held_count && muse_hatch_ready()) {
+            ESP_LOGI(TAG, "Muse in reach: streaming the note so far");
+            go_live();
+        }
+        muse_state_set_progress((float)n / MAX_FRAMES);
+        if (!heard && ok && tick) {
+            muse_state_set_caption(s_live ? "LISTENING %.1fs" : "RECORDING %.1fs", (double)n / MUSE_AUDIO_RATE);
+        }
+        /* The wake turn's own endings. */
+        if (!stop_tail && got_event(MUSE_PTT_DOWN)) {
+            if (!vad.speech) {
+                result = WAKE_REC_CANCELLED;   /* pressed before saying anything */
+                break;
+            }
+            stop_tail = true;   /* a press ends it like a release: keep the tail */
+            stop_at = n + TAIL_FRAMES < MAX_FRAMES ? n + TAIL_FRAMES : MAX_FRAMES;
+        }
+        muse_wake_vad_result_t vr = muse_wake_vad_feed(
+            &vad, muse_audio_dbfs(s_chunk, MUSE_AUDIO_CHUNK),
+            (uint32_t)(esp_timer_get_time() / 1000));
+        if (vr == MUSE_WAKE_VAD_DONE_NOSPEECH) {
+            result = WAKE_REC_NOSPEECH;
+            break;
+        }
+        if (vr == MUSE_WAKE_VAD_DONE_SPEECH && !stop_tail) {
+            stop_tail = true;
+            stop_at = n + TAIL_FRAMES < MAX_FRAMES ? n + TAIL_FRAMES : MAX_FRAMES;
+        }
+    }
+    take_pre(&st, s_pre_fill);
+    muse_state_set_level(0);
+    ESP_LOGI(TAG, "wake: recorded %.2fs (%d)", (double)n / MUSE_AUDIO_RATE, (int)result);
+    if (result == WAKE_REC_NOSPEECH || result == WAKE_REC_CANCELLED) {
+        return result;   /* before the !vad.speech fallthrough below,
+                          * which would rename a press-cancel NOSPEECH */
+    }
+    if (!ok) {
+        return WAKE_REC_ERROR;
+    }
+    if (gave_up) {
+        return WAKE_REC_GAVEUP;
+    }
+    if (!vad.speech) {
+        return WAKE_REC_NOSPEECH;   /* the cap ran out on a quiet room */
+    }
+    return WAKE_REC_OK;
+}
+
+/*
+ * finish_note() for a judge probe. The differences are all the
+ * silence contract: no chirp before the verdict (the reply itself
+ * is the first sound a real conversation makes), and the note is
+ * never held — a probe Muse couldn't judge now must not be
+ * answered later, when nobody remembers waking it. *silent: the
+ * probe ended without a word (discarded, unsent or failed).
+ * Returns the reply's interrupted, like finish_note().
+ */
+static bool finish_note_judge(bool *silent)
+{
+    bool delivered = false, discarded = false;
+    bool fed = false;
+    if (s_live && s_sent == s_rec_n) {
+        muse_hatch_turn_end();
+        fed = true;
+    }
+    if (!fed) {
+        muse_state_set_mode(MUSE_MODE_THINKING);
+        fed = feed_rest(s_rec, s_rec_n, &s_sent, false) == FED;
+        if (!fed) {
+            muse_hatch_turn_cancel();
+        }
+    }
+    bool interrupted = false;
+    if (fed) {
+        interrupted = hatch_reply_impl(&delivered, false, true, &discarded);
+    }
+    drop_rec();
+    *silent = discarded || !fed;
+    if (*silent) {
+        printf("@wake.judge silent discarded=%d fed=%d\n", discarded ? 1 : 0, fed ? 1 : 0);
+        fflush(stdout);
+    }
+    return interrupted;
+}
+
+/* Back to exactly how the gadget was, without a sound or a word:
+ * no poke (the standby clock keeps the time it already had), no
+ * caption, the listening face gone. */
+static void silent_idle(void)
+{
+    muse_state_set_progress(0);
+    muse_state_set_level(0);
+    muse_state_set_mode(MUSE_MODE_IDLE);
+    muse_state_set_caption("%s", "");
+}
+
+/*
+ * One wake-word detection, consumed here (the voice task is the
+ * mic's owner). Direct mode is a press that never happened: the
+ * sentence after the wake word goes out as a note and the reply
+ * plays. Judge mode sends it as a probe instead: conversation if
+ * it was for the gadget, silence if it wasn't. Returns the press
+ * flow's pending_down: a press interrupted the reply and starts
+ * a note of its own.
+ */
+/* A wake turn that ends silently hands the screen back the way
+ * it found it: if the poke lifted the screen saver to listen,
+ * ask for it back at once instead of leaving the screen awake
+ * for a whole fresh idle timeout. (Asleep is never a pre-wake
+ * state — the gate is shut while asleep — so there is no screen
+ * state beyond the saver to restore.) */
+static void silent_idle_back(bool was_standby)
+{
+    silent_idle();
+    if (was_standby) {
+        muse_state_request_standby_now();
+    }
+}
+
+static bool wake_turn(void)
+{
+    bool judge = muse_settings_wake_mode() == MUSE_WAKE_MODE_JUDGE;
+    printf("@wake.turn %s\n", judge ? "judge" : "direct");
+    fflush(stdout);
+    bool was_standby = muse_state_standby();
+    muse_state_poke();   /* the poke is what lifts the standby: its "due" drops */
+    muse_state_set_asleep(false);
+    if (judge && (s_held_count || !muse_hatch_ready())) {
+        /* A probe needs a clean run at Muse: saved notes still
+         * waiting would take the arm for their own turn, and a
+         * probe that can't be judged now must not become a note
+         * that's answered later. Degrade to a direct turn — the
+         * owner did say the wake word. */
+        ESP_LOGI(TAG, "wake: judge degraded to direct (held=%d, ready=%d)",
+                 s_held_count, muse_hatch_ready());
+        judge = false;
+    }
+    if (!can_record()) {
+        return false;   /* can_record already captioned why */
+    }
+    if (judge) {
+        muse_hatch_turn_arm_judge(MUSE_WAKE_JUDGE_MESSAGE);
+    }
+    note_toggled(true);
+    wake_rec_result_t r = record_wake(judge);
+    note_toggled(false);
+    if (r == WAKE_REC_NOSPEECH || r == WAKE_REC_CANCELLED) {
+        muse_hatch_turn_cancel();   /* also clears a judge arm that never fired */
+        drop_rec();
+        silent_idle_back(was_standby);
+        if (r == WAKE_REC_CANCELLED) {
+            /* The discard itself stays silent — nothing is sent —
+             * but a deliberate press must not feel ignored: flash
+             * the hint (it renders as 已取消 in the Chinese UI). */
+            muse_state_set_hint("CANCELLED");
+        }
+        return false;
+    }
+    if (r == WAKE_REC_ERROR) {
+        muse_hatch_turn_cancel();   /* a live turn may be open; leave nothing behind */
+        drop_rec();
+        go_idle("MICROPHONE ERROR - TRY AGAIN");
+        return false;
+    }
+    if (judge) {
+        if (r == WAKE_REC_GAVEUP || !s_tried) {
+            /* The live turn failed, or never started: nothing may
+             * be held or sent later. End it silently. */
+            muse_hatch_turn_cancel();
+            drop_rec();
+            silent_idle_back(was_standby);
+            printf("@wake.judge silent gaveup=%d tried=%d\n",
+                   r == WAKE_REC_GAVEUP ? 1 : 0, s_tried ? 1 : 0);
+            fflush(stdout);
+            return false;
+        }
+        bool silent = false;
+        bool interrupted = finish_note_judge(&silent);
+        if (silent) {
+            silent_idle_back(was_standby);
+            return false;
+        }
+        if (!interrupted && muse_state_mode(NULL) != MUSE_MODE_IDLE) {
+            muse_state_make_happy();
+            go_idle("");
+        }
+        return interrupted;
+    }
+    bool interrupted = finish_note();
+    if (!interrupted && muse_state_mode(NULL) != MUSE_MODE_IDLE) {
+        muse_state_make_happy();
+        go_idle("");
+    }
+    return interrupted;
+}
+#endif /* CONFIG_MUSE_WAKE */
+
 /*
  * Whether a press can record: Hatch within reach, or (HOLD_NOTES) set up
  * with room to save the note. If not, the caption says why.
@@ -1314,36 +1666,53 @@ static void note_toggled(bool on)
 /*
  * Meeting mode (project V1.1, P2): while the gadget mode is MEETING the
  * voice task records the room to a WAV file on the storage partition
- * instead of idling. Entering the mode starts a recording; a talk press,
- * leaving the mode or a full disk ends it, and the file is finalized
- * before the caption says so. This task never writes flash itself (its
- * stack is in PSRAM): encoded blocks go to muse_meeting's writer task.
- * After a press stop the session stays disarmed until the next press, so
- * the press is a plain record/stop toggle within the mode.
+ * instead of idling — but only when told to (Hugh's flow, 2026-11-22,
+ * after the auto-start version confused him: the device recorded on
+ * its own at mode entry and boot, and any press stopped it). Entering
+ * the mode now only publishes an ASK prompt on the face's dialog band;
+ * a session starts on the band button's request or a talk press, and
+ * ends on the band's End meeting followed by a confirming press —
+ * leaving the mode, a full disk or shutdown still end it at once, and
+ * the file is finalized before the caption says so. This task never
+ * writes flash itself (its stack is in PSRAM): encoded blocks go to
+ * muse_meeting's writer task. The flow state itself is shared through
+ * muse_state_meeting_*; s_meet_start_req is this task's own latch for
+ * a press that arrived outside a session.
  */
-static bool s_meet_armed = true;
+static bool s_meet_start_req;
 static bool s_meet_failed;
 /* Start-failure policy (meeting_start_failed): how many consecutive
  * starts have failed this visit, and when the next quiet retry is due. */
 static int s_meet_tries;
 static int64_t s_meet_retry_at_us;
-/* The last start failure was the stage allocation, not begin(): the
- * two report differently (begin also returns NO_MEM for a full disk,
- * which is a storage problem, not a memory one). */
+/* The last start failure's kind, which meeting_start_failed words its
+ * report from: the stage allocation reports as memory, a full disk as
+ * full, and anything else from begin() as storage. begin() keeps the
+ * three apart — a full disk is MUSE_MEETING_ERR_FULL, its own code,
+ * not the NO_MEM it used to share with real memory failures. */
 static bool s_meet_err_oom;
+static bool s_meet_err_full;
 #define MEET_RETRY_TRIES 3
 #define MEET_RETRY_DELAY_US 1500000
+/* How long the end-confirm prompt waits for the top key before the
+ * recording simply goes on (Hugh's flow, 2026-11-22). */
+#define MEET_CONFIRM_US 15000000
+/* How long the "tap End meeting first" reminder stays up after a
+ * bare press during a recording. */
+#define MEET_NAG_US 2500000
 /* The gadget mode the voice loop saw last pass, for the mode-switch
  * hint dismissal in voice_task. */
 static int s_last_gmode = -1;
 
-/* A meeting start failed. begin()'s own setup already re-arms after a
- * failure, because the usual cause is a first use that lost the memory
- * race while the device was busy — transient, and worth retrying
- * quietly before the user hears about it. Only after MEET_RETRY_TRIES
- * consecutive failures does the visit latch as failed, and what it
- * shows is a hint: it expires on its own, and a mode switch dismisses
- * it (voice_task). A board with no storage partition at all
+/* A meeting start failed. Starts are explicit in the current flow
+ * (button or press), so nothing retries on its own: the delay below
+ * only throttles how fast attempts can follow each other, because
+ * the usual cause is a first use that lost the memory race while the
+ * device was busy — transient, and gone a moment later. Only after
+ * MEET_RETRY_TRIES consecutive failures does the visit latch as
+ * failed, and what it shows is a hint: it expires on its own, and a
+ * mode switch dismisses it (voice_task). A fresh explicit start
+ * clears the latch. A board with no storage partition at all
  * (ESP_ERR_NOT_FOUND) can never succeed, so it latches at once. */
 static void meeting_start_failed(esp_err_t err)
 {
@@ -1355,7 +1724,8 @@ static void meeting_start_failed(esp_err_t err)
     if (s_meet_tries >= MEET_RETRY_TRIES) {
         s_meet_failed = true;
         const char *msg = s_meet_err_oom ? "MEETING OUT OF MEMORY"
-                                         : "MEETING STORAGE UNAVAILABLE";
+                                         : s_meet_err_full ? "MEETING STORAGE FULL"
+                                                           : "MEETING STORAGE UNAVAILABLE";
         muse_state_set_hint(msg);
     } else {
         s_meet_retry_at_us = esp_timer_get_time() + MEET_RETRY_DELAY_US;
@@ -1385,6 +1755,7 @@ static esp_err_t meeting_session(void)
          * policy (meeting_start_failed) — a transient failure retries
          * quietly instead of reporting storage dead on a single tap. */
         s_meet_err_oom = false;
+        s_meet_err_full = berr == MUSE_MEETING_ERR_FULL;
         muse_state_set_mode(MUSE_MODE_IDLE);
         return berr;
     }
@@ -1397,15 +1768,23 @@ static esp_err_t meeting_session(void)
          * caller reports it under the same retry policy as begin(). */
         muse_state_set_mode(MUSE_MODE_IDLE);
         s_meet_err_oom = true;
+        s_meet_err_full = false;
         return ESP_ERR_NO_MEM;
     }
     muse_state_set_mode(MUSE_MODE_IDLE);
     muse_state_set_recording(true);
+    muse_state_meeting_set_ui(MUSE_MEET_UI_RECORDING);
     muse_state_set_caption("REC 00:00");
     size_t staged = 0;
     uint32_t total = 0, blocks = 0;
     uint32_t enc_samples = 0;   /* samples actually handed to the writer: the WAV fact count */
     bool stop_press = false, full = false, error = false;
+    /* End-confirm flow (Hugh, 2026-11-22): end_ask is set by the
+     * band's End meeting (a UI request); only a press while it is
+     * set stops the session, and it lapses after MEET_CONFIRM_US.
+     * A bare press instead earns the nag caption until nag_until_us. */
+    bool end_ask = false;
+    int64_t end_deadline_us = 0, nag_until_us = 0;
     int64_t start_us = esp_timer_get_time();
     int last_sec = -1;
     while (!full && !error) {
@@ -1439,14 +1818,41 @@ static esp_err_t meeting_session(void)
         muse_input_event_t ev;
         while (xQueueReceive(s_queue, &ev, 0) == pdTRUE) {
             muse_state_poke();
-            /* Any press stops a meeting recording. Unlike record() there
-             * is no epoch check: in this mode a press has no other meaning,
-             * and an epoch bumped by a full input queue must not leave a
-             * recording unstoppable. */
+            /* A press only stops the recording as the CONFIRMING
+             * press — while an end request from the screen is pending
+             * (end_ask). Unlike record() there is no epoch check: in
+             * this mode a press has no other meaning, and an epoch
+             * bumped by a full input queue must not leave a recording
+             * unstoppable. A bare press (no end pending) never stops:
+             * it earns the reminder caption instead. */
             if (ev.type == MUSE_PTT_DOWN) {
-                stop_press = true;
+                if (end_ask) {
+                    stop_press = true;
+                } else {
+                    nag_until_us = esp_timer_get_time() + MEET_NAG_US;
+                    muse_state_set_caption("TAP END MEETING FIRST");
+                }
             }
             muse_input_clear_call_pending(ev.mark);   /* presses end here, like record()'s */
+        }
+        /* The band button's requests (and the bench console's). */
+        int req = muse_state_meeting_take_request();
+        if (req == MUSE_MEET_REQ_END_ASK && !end_ask) {
+            end_ask = true;
+            end_deadline_us = esp_timer_get_time() + MEET_CONFIRM_US;
+            muse_state_meeting_set_ui(MUSE_MEET_UI_CONFIRM);
+            muse_state_set_caption("PRESS TOP KEY TO END");
+            muse_state_poke();
+        } else if (req == MUSE_MEET_REQ_END_CANCEL && end_ask) {
+            end_ask = false;
+            muse_state_meeting_set_ui(MUSE_MEET_UI_RECORDING);
+            last_sec = -1;   /* the REC caption comes back at once */
+            muse_state_poke();
+        }
+        if (end_ask && esp_timer_get_time() >= end_deadline_us) {
+            end_ask = false;   /* unconfirmed: the recording goes on */
+            muse_state_meeting_set_ui(MUSE_MEET_UI_RECORDING);
+            last_sec = -1;
         }
         if (stop_press || muse_settings_gadget_mode() != MUSE_GADGET_MODE_MEETING
             || atomic_load(&s_shutdown)) {
@@ -1456,7 +1862,13 @@ static esp_err_t meeting_session(void)
         if (sec != last_sec) {
             last_sec = sec;
             muse_state_poke();   /* a recording keeps the screen (and its REC marker) up */
-            muse_state_set_caption("REC %02d:%02d", sec / 60, sec % 60);
+            if (end_ask) {
+                muse_state_set_caption("PRESS TOP KEY TO END");
+            } else if (esp_timer_get_time() < nag_until_us) {
+                muse_state_set_caption("TAP END MEETING FIRST");
+            } else {
+                muse_state_set_caption("REC %02d:%02d", sec / 60, sec % 60);
+            }
         }
     }
     if (!error && staged > 0) {
@@ -1479,7 +1891,6 @@ static esp_err_t meeting_session(void)
     muse_state_set_recording(false);
     esp_err_t end = muse_meeting_end(enc_samples);
     free(stage);
-    s_meet_armed = false;
     int secs = (int)(enc_samples / MUSE_AUDIO_RATE);
     char msg[64];
     if (end != ESP_OK) {
@@ -1488,7 +1899,11 @@ static esp_err_t meeting_session(void)
          * (upstream's caption/hint split, tests/test_muse_caption_hint). */
         muse_state_set_caption("MEETING SAVE FAILED");
     } else if (full) {
-        snprintf(msg, sizeof(msg), "STORAGE FULL - SAVED %s", name);
+        /* The format goes through the language lookup first (the way
+         * muse_state translates captions), or the translated wording
+         * could never match: the hint is already formatted by the
+         * time it is set. */
+        snprintf(msg, sizeof(msg), muse_lang_message("STORAGE FULL - SAVED %s"), name);
         muse_state_set_hint(msg);
     } else if (error) {
         snprintf(msg, sizeof(msg), "SAVED %s (STOPPED EARLY)", name);
@@ -1518,7 +1933,7 @@ static void voice_task(void *arg)
             muse_input_event_t ev;
             bool asleep = muse_state_asleep();
             bool battery = muse_state_on_battery();
-            bool rest = asleep && battery && !s_chirp && !s_mp3test && !s_loopback;
+            bool rest = asleep && battery && !s_chirp && !s_mp3test && !s_loopback && !s_raw_capture;
 #if HOLD_NOTES
             /* A press goes first: send_held() leaves it queued and returns
              * without backing off, so retrying before it's read would spin. */
@@ -1565,6 +1980,14 @@ static void voice_task(void *arg)
                 muse_audio_loopback_test(muse_settings_volume());
                 pre_reset();
             }
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+            if (s_raw_capture) {
+                int seconds = s_raw_capture;
+                s_raw_capture = 0;
+                muse_audio_raw_capture(seconds);
+                pre_reset();
+            }
+#endif
             /* A press goes first (a waking one too: it may only wake Muse). */
             muse_input_event_t next;
             if (xQueuePeek(s_queue, &next, 0) != pdTRUE && muse_hatch_incoming()) {
@@ -1589,16 +2012,25 @@ static void voice_task(void *arg)
                 muse_state_expire_hint();
             }
             s_last_gmode = gmode;
-            /* Meeting mode records instead of idling (see meeting_session). */
+            /* Meeting mode (see meeting_session): the mode no longer
+             * records on its own. Publish the ASK prompt and wait; a
+             * session starts only on an explicit start — the band
+             * button's or the bench console's request, or a press the
+             * press path below latched into s_meet_start_req. A queued
+             * press is never consumed here: the press path owns it. */
             if (gmode == MUSE_GADGET_MODE_MEETING) {
-                /* A press already queued belongs to the press path below
-                 * (it re-arms), not to a session that would read it as
-                 * an instant stop. */
-                muse_input_event_t peek;
-                bool press_queued = xQueuePeek(s_queue, &peek, 0) == pdTRUE
-                                    && peek.type == MUSE_PTT_DOWN;
-                if (s_meet_armed && !s_meet_failed && !atomic_load(&s_shutdown)
-                    && esp_timer_get_time() >= s_meet_retry_at_us && !press_queued) {
+                if (muse_state_meeting_ui() == MUSE_MEET_UI_NONE) {
+                    muse_state_meeting_set_ui(MUSE_MEET_UI_ASK);
+                }
+                int req = muse_state_meeting_take_request();
+                if (req == MUSE_MEET_REQ_START) {
+                    s_meet_failed = false;   /* an explicit start retries a latched failure */
+                    s_meet_tries = 0;
+                }
+                bool start = req == MUSE_MEET_REQ_START || s_meet_start_req;
+                s_meet_start_req = false;
+                if (start && !atomic_load(&s_shutdown)
+                    && esp_timer_get_time() >= s_meet_retry_at_us) {
                     esp_err_t merr = meeting_session();
                     if (merr != ESP_OK) {
                         meeting_start_failed(merr);
@@ -1606,17 +2038,37 @@ static void voice_task(void *arg)
                         s_meet_tries = 0;
                         s_meet_retry_at_us = 0;
                     }
+                    /* Back to ASK for the next meeting — or NONE if
+                     * the mode changed under the session. */
+                    muse_state_meeting_set_ui(
+                        muse_settings_gadget_mode() == MUSE_GADGET_MODE_MEETING
+                            ? MUSE_MEET_UI_ASK
+                            : MUSE_MEET_UI_NONE);
                     pre_reset();
                     continue;
                 }
             } else {
-                s_meet_armed = true;   /* re-arm for the next visit */
+                if (muse_state_meeting_ui() != MUSE_MEET_UI_NONE) {
+                    muse_state_meeting_set_ui(MUSE_MEET_UI_NONE);
+                }
+                s_meet_start_req = false;
                 s_meet_failed = false;
                 s_meet_tries = 0;
                 s_meet_retry_at_us = 0;
             }
             /* The 20 ms read paces this loop. */
             idle_capture();
+#if CONFIG_MUSE_WAKE
+            /* A wake-word detection starts a turn of its own —
+             * unless a press is already queued (a real press wins).
+             * Take, don't peek-and-leak: a detection the room has
+             * moved past is simply spent. */
+            if (xQueuePeek(s_queue, &ev, 0) != pdTRUE && muse_wake_take_trigger()) {
+                pending_down = wake_turn();
+                pre_reset();
+                continue;
+            }
+#endif
             if (xQueueReceive(s_queue, &ev, 0) != pdTRUE) {
                 continue;
             }
@@ -1630,18 +2082,18 @@ static void voice_task(void *arg)
             s_press_us = ev.at_us;
             wake = ev.wake;
             if (muse_settings_gadget_mode() == MUSE_GADGET_MODE_MEETING) {
-                /* A press outside a running meeting session: re-arm (the
-                 * recording starts on the next loop pass), clearing any
-                 * latched start failure so the press retries it. A waking
-                 * press only wakes. */
+                /* A press outside a running meeting session is the
+                 * flow's other start button: it latches a start
+                 * request the meeting branch runs on its next pass,
+                 * clearing any latched start failure so the press
+                 * retries it. A waking press only wakes. */
                 muse_input_clear_call_pending(ev.mark);
                 if (!ev.wake) {
                     muse_state_set_mode(MUSE_MODE_IDLE);
                     s_meet_failed = false;
                     s_meet_tries = 0;
                     s_meet_retry_at_us = 0;
-                    s_meet_armed = true;
-                    muse_state_set_hint("MEETING - STARTING");
+                    s_meet_start_req = true;
                 }
                 pre_reset();
                 continue;
@@ -1706,10 +2158,17 @@ static void voice_task(void *arg)
             pre_reset();
             muse_state_set_level(0);
             if (atomic_load(&s_shutdown) || muse_state_mode(NULL) == MUSE_MODE_OFF) continue;
-#if CONFIG_MUSE_REALTIME_VOICE && !CONFIG_MUSE_BOARD_M5STACK_STOPWATCH
+#if CONFIG_MUSE_REALTIME_VOICE && !CONFIG_MUSE_BOARD_M5STACK_STOPWATCH && !CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
             /* Other boards retain tap-to-call beside holding for a note.
-             * In text mode a tap must not start a call: it falls through to
-             * too_short(), which tells the user to hold to talk. */
+             * The 1.75C gadget is the exception: tap-to-call is sealed
+             * off there (Hugh, 2026-11-22: the realtime call is too
+             * rough to use, parked for later; corrected the same day —
+             * only the dial goes, the voice mode itself with
+             * hold-to-talk and spoken replies stays). On the gadget a
+             * tap falls through to too_short(), which tells the user to
+             * hold to talk. Unsealing is dropping the board from this
+             * condition. In text mode a tap must not start a call
+             * either: same fall-through. */
             if (result == NOTE_TAP && muse_settings_gadget_mode() == MUSE_GADGET_MODE_CALL
                 && s_press_input_epoch == muse_input_call_epoch()
                 && muse_voice_call_ready()) {
@@ -1782,6 +2241,14 @@ void muse_voice_request_chirp(void)
 void muse_voice_request_loopback(void)
 {
     s_loopback = true;
+    muse_state_nudge();
+}
+
+void muse_voice_request_raw_capture(int seconds)
+{
+    if (seconds < 1) seconds = 1;
+    if (seconds > 10) seconds = 10;
+    s_raw_capture = seconds;
     muse_state_nudge();
 }
 

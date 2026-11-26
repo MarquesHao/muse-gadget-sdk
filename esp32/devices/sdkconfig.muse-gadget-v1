@@ -31,3 +31,13 @@ CONFIG_MUSE_GADGET_ZH=y
 # anything personal; it is compiled into the firmware for anyone holding
 # the device to read.
 CONFIG_MUSE_DEVICE_GUIDE="devices/guides/muse-gadget-175c.md"
+#
+# Seamless wake (1123o): the "Hi Muse" wake word on the live
+# microphone, gated on the wake switch, external power and an
+# idle-or-standby screen. The switch defaults off; the feature is
+# inert until the owner turns it on in Settings.
+CONFIG_MUSE_WAKE=y
+# Meeting upload (1123p): sealed segments are archived to the
+# owner's VM over Link's /fs/write and deleted locally once the
+# VM copy is confirmed.
+CONFIG_MUSE_MEETUP=y

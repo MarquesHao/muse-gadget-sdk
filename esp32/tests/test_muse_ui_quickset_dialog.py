@@ -122,6 +122,33 @@ class QuickSettingsTileTest(unittest.TestCase):
         # The tile refreshes from the chrome tick, like the settings pages.
         self.assertIn("quickset_refresh();", body_of(self.src, "static void update_chrome"))
 
+    def test_quick_volume_release_chirps_like_the_sound_page(self) -> None:
+        # Hugh (2026-11-24): the Sound page's volume slider chirps on
+        # release so the new level is heard at once; the quick tile's
+        # never did. Same call — and gated on the speaker setting, so
+        # a release while muted stays silent (the level still saves).
+        done = body_of(self.src, "static void on_quickset_volume_done")
+        self.assertIn("muse_voice_request_chirp()", done)
+        self.assertLess(done.index("muse_settings_speaker_on()"),
+                        done.index("muse_voice_request_chirp()"))
+
+    def test_quick_tile_carries_the_speaker_toggle(self) -> None:
+        # Hugh (2026-11-24): a mute/unmute toggle on the quick tile,
+        # driving the one persisted speaker setting the Sound page's
+        # switch and the face's hold-to-mute also drive — and the
+        # tile refresh follows flips made on those other surfaces.
+        build = body_of(self.src, "static void build_quick_tile")
+        self.assertIn("s_qset_spk_btn", build)
+        self.assertIn("on_quickset_speaker", build)
+        handler = body_of(self.src, "static void on_quickset_speaker")
+        self.assertIn("muse_settings_set_speaker_on(!muse_settings_speaker_on())", handler)
+        paint = body_of(self.src, "static void quick_spk_paint")
+        self.assertIn("muse_settings_speaker_on()", paint)
+        self.assertIn("LV_SYMBOL_MUTE", paint)
+        refresh = body_of(self.src, "static void quickset_refresh")
+        self.assertIn("muse_settings_speaker_on()", refresh)
+        self.assertIn("quick_spk_paint()", refresh)
+
     def test_quick_tile_palette_is_neutral_not_violet(self) -> None:
         # Menu fix round (2026-11-18): Hugh's photos showed this tile in
         # a lavender wash — the face palette's dim/lit colours are
@@ -209,7 +236,7 @@ class QuickSettingsTileTest(unittest.TestCase):
         # The middle dot is in neither the Latin face nor the CJK subset
         # font, so it drew as a tofu box between the hint's two halves.
         build = body_of(self.src, "static void build_quick_tile")
-        self.assertIn("顶键：按住说话，轻点通话", build)
+        self.assertIn("顶键：按住说话", build)
         self.assertNotIn("·", build)
 
     def test_quick_tile_column_centred_on_minimal_face(self) -> None:
@@ -297,9 +324,10 @@ class CaptionDialogTest(unittest.TestCase):
         at = build.index("s_dialog = lv_obj_create(face)")
         self.assertIn("if (muse_board->minimal_face)", build[max(0, at - 1600):at])
         self.assertIn("lv_obj_add_flag(s_dialog, LV_OBJ_FLAG_HIDDEN)", build)
-        # Below the mouth, and it must not eat touches.
+        # Below the mouth. Since 2026-11-22 it does take touches: a
+        # vertical drag on the band pages its text by hand.
         self.assertIn("lv_obj_align(s_dialog, LV_ALIGN_TOP_MID, 0, DIALOG_TOP)", build)
-        self.assertIn("lv_obj_remove_flag(s_dialog, LV_OBJ_FLAG_CLICKABLE)", build)
+        self.assertIn("lv_obj_add_event_cb(s_dialog, on_dialog_press, LV_EVENT_ALL, NULL)", build)
 
     def test_caption_moves_into_the_box(self) -> None:
         self.assertIn("lv_obj_set_parent(s_caption_lbl, s_dialog_text)", self.src)
@@ -378,6 +406,10 @@ class CaptionDialogTest(unittest.TestCase):
         self.assertLess(tick.index("s_dialog_since = lv_tick_get();"),
                         tick.index("uint32_t elapsed = lv_tick_get() - s_dialog_since;"))
         self.assertIn("lv_obj_set_y(lbl, -(int)offset)", tick)
+        # A drag on the band overrides the timed scroll until the band
+        # goes away; the next showing auto-scrolls again.
+        self.assertIn("if (s_dialog_manual >= 0)", tick)
+        self.assertIn("s_dialog_manual = -1;   /* band gone: the next text auto-scrolls again */", tick)
         self.assertIn("lv_label_set_long_mode(lbl, LV_LABEL_LONG_MODE_WRAP)", tick)
         self.assertIn("lv_obj_set_parent(s_reply_lbl, s_dialog_text)", self.src)
         self.assertIn("lv_obj_remove_flag(s_dialog_text, LV_OBJ_FLAG_SCROLLABLE)", self.src)

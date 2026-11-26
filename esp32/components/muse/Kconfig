@@ -118,6 +118,78 @@ menu "Muse"
             Optional camera support is not required and unsupported matrix
             features are explicitly skipped. Never enable in a release profile.
 
+    config MUSE_MEETUP
+        bool "Meeting upload: archive segments to the owner's VM"
+        depends on MUSE_BOARD_WAVESHARE_S3_175C
+        default n
+        help
+            Meeting mode's segmented upload (1123p): a recording is
+            sealed every 5 minutes and the sealed segments are
+            archived to the owner's Muse VM over Link's daemon
+            requests (POST /fs/write, data_base64 + append), then
+            deleted locally once the VM copy is confirmed. Needs
+            PSRAM for the chunk buffers and its worker task.
+
+    config MUSE_WAKE
+        bool "Seamless wake: \"Hi Muse\" wake word (microWakeWord)"
+        depends on MUSE_BOARD_WAVESHARE_S3_175C
+        default n
+        help
+            The shipped seamless-wake feature (1123o): the
+            self-trained microWakeWord "Hi Muse" model (62,304 B
+            streaming TFLite, embedded in the app) runs through
+            TFLite Micro and the vendored TFLM microfrontend on the
+            live microphone, gated on the wake switch, external
+            power and an idle-or-standby screen. A detection starts
+            a voice turn directly, or — in judge mode — records one
+            sentence and lets Muse decide whether it was meant for
+            the gadget before anything is said back. Pulls in
+            espressif/esp-tflite-micro (see idf_component.yml, the
+            dependency is rule-gated on the shared shadow symbol
+            below). Enabled by the gadget-v1 overlay.
+
+    config MUSE_WAKE_SPIKE
+        bool "Wake-word spike: MultiNet English feasibility (bench only)"
+        depends on MUSE_BOARD_WAVESHARE_S3_175C
+        depends on !MUSE_WAKE
+        default n
+        help
+            BENCH ONLY, never enable in a release profile: a spike
+            that loads ESP-SR MultiNet English ("muse" / "hey muse")
+            behind a power-and-idle gate, fed with PCM streamed over
+            the console, to measure its memory cost, hit rate and
+            false-trigger rate on this board. Needs the bench
+            partition table with a "model" partition
+            (partitions_muse_gadget_spike.csv, selected by
+            devices/sdkconfig.muse-wakespike).
+
+    config MUSE_WAKE_SPIKE2
+        bool "Wake-word spike 2: microWakeWord tiny model (bench only)"
+        depends on MUSE_BOARD_WAVESHARE_S3_175C
+        default n
+        help
+            BENCH ONLY, never enable in a release profile: a spike
+            that runs the self-trained microWakeWord "hey muse"
+            model (62,304 B streaming TFLite) through TFLite Micro
+            and the vendored TFLM microfrontend, behind the same
+            power-and-idle gate as the MultiNet spike, fed with PCM
+            streamed over the console, to measure its memory cost
+            next to the frame library and to check the on-device
+            pipeline against the offline eval_c verdicts. Pulls in
+            espressif/esp-tflite-micro (see idf_component.yml, the
+            dependency is rule-gated on this config). Uses the
+            stock partition table; the model is embedded in the app.
+
+    # Always defined, like MUSE_BOARD_ID / MUSE_VIDEO_MDNS, so the
+    # idf_component.yml rule for esp-tflite-micro can key off it:
+    # the component manager's pre-Kconfig pass cannot evaluate the
+    # board-dependent bool above (a rule on it collapses the whole
+    # dependency solve).
+    config MUSE_WAKE_SPIKE2_DEP
+        string
+        default "y" if MUSE_WAKE_SPIKE2 || MUSE_WAKE
+        default "n"
+
     config MUSE_WATCHER_CAMERA
         bool "SenseCAP Watcher camera capture and live preview"
         depends on MUSE_BOARD_SENSECAP_WATCHER && SPIRAM

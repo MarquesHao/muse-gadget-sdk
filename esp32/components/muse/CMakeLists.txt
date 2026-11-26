@@ -27,11 +27,14 @@ if(CONFIG_MUSE_ENABLED)
         "muse_board.c"
         "muse_console.c"
         "muse_state.c"
+        "muse_standby_core.c"
+        "muse_imu.c"
         "muse_battery.c"
         "muse_audio.c"
         "muse_pmu.c"
         "muse_input.c"
         "muse_voice.c"
+        "muse_wake_core.c"
         "muse_meeting.c"
         "muse_adpcm.c"
         "muse_settings.c"
@@ -40,11 +43,11 @@ if(CONFIG_MUSE_ENABLED)
         "muse_lang_zh.c"
         "muse_link.c"
         "muse_ble.c")
-    list(APPEND srcs "muse_ui.c" "muse_menu.c" "muse_settings_ui.c" "muse_keypad.c" "muse_lv_mem.c" "muse_frames.c")
+    list(APPEND srcs "muse_ui.c" "muse_menu.c" "muse_settings_ui.c" "muse_keypad.c" "muse_lv_mem.c" "muse_frames.c" "muse_gesture.c")
     # The frame face's embedded boot/fallback still (tools/gen_boot_still.py)
     # stands in for the committed no-still stub when a board-local one exists
-    # here; this avatar/ is gitignored, like the custom avatar below, because
-    # the artwork is the board owner's own, not the repository's to ship.
+    # here; this avatar/ is gitignored because the artwork is the board
+    # owner's own, not the repository's to ship.
     file(GLOB boot_still CONFIGURE_DEPENDS "${COMPONENT_DIR}/avatar/muse_boot_still.c")
     if(boot_still)
         message(STATUS "Boot still: components/muse/avatar/muse_boot_still.c")
@@ -65,16 +68,51 @@ if(CONFIG_MUSE_ENABLED)
     if(CONFIG_MUSE_CJK_FONT)
         list(APPEND srcs "fonts/muse_font_cjk_noto_16.c")   # captions' CJK fallback
     endif()
-    # Your own character (tools/muse/AVATAR_RECIPE.md) stands in for the default
-    # avatar when avatar/muse_pixel.c exists here; this avatar/ is gitignored. The
-    # default is in avatar/ at the top of the project.
-    file(GLOB custom_avatar CONFIGURE_DEPENDS "${COMPONENT_DIR}/avatar/muse_pixel.c")
-    if(custom_avatar)
-        message(STATUS "Custom avatar: components/muse/avatar/muse_pixel.c")
-        list(APPEND srcs "avatar/muse_pixel.c")
-    else()
-        list(APPEND srcs "../../avatar/muse_pixel.c")
+    if(CONFIG_MUSE_WAKE_SPIKE)
+        list(APPEND srcs "muse_wakespike.c")   # bench-only wake-word spike
     endif()
+    # The microfrontend sources are vendored verbatim from
+    # pymicro-features 2.0.2 (the exact code that generated the
+    # training/eval features); see microfrontend/ provenance in
+    # muse_wakespike2.cpp. Shared by the bench spike and the shipped
+    # wake feature. TFLite Micro itself is a managed component,
+    # rule-gated in idf_component.yml.
+    set(muse_microfrontend_srcs
+        "microfrontend/tensorflow/lite/experimental/microfrontend/lib/kiss_fft_int16.cc"
+        "microfrontend/tensorflow/lite/experimental/microfrontend/lib/fft.cc"
+        "microfrontend/tensorflow/lite/experimental/microfrontend/lib/fft_util.cc"
+        "microfrontend/tensorflow/lite/experimental/microfrontend/lib/filterbank.cc"
+        "microfrontend/tensorflow/lite/experimental/microfrontend/lib/filterbank_util.cc"
+        "microfrontend/tensorflow/lite/experimental/microfrontend/lib/frontend.cc"
+        "microfrontend/tensorflow/lite/experimental/microfrontend/lib/frontend_util.cc"
+        "microfrontend/tensorflow/lite/experimental/microfrontend/lib/log_lut.cc"
+        "microfrontend/tensorflow/lite/experimental/microfrontend/lib/log_scale.cc"
+        "microfrontend/tensorflow/lite/experimental/microfrontend/lib/log_scale_util.cc"
+        "microfrontend/tensorflow/lite/experimental/microfrontend/lib/noise_reduction.cc"
+        "microfrontend/tensorflow/lite/experimental/microfrontend/lib/noise_reduction_util.cc"
+        "microfrontend/tensorflow/lite/experimental/microfrontend/lib/pcan_gain_control.cc"
+        "microfrontend/tensorflow/lite/experimental/microfrontend/lib/pcan_gain_control_util.cc"
+        "microfrontend/tensorflow/lite/experimental/microfrontend/lib/window.cc"
+        "microfrontend/tensorflow/lite/experimental/microfrontend/lib/window_util.cc"
+        "microfrontend/kissfft/kiss_fft.cc"
+        "microfrontend/kissfft/tools/kiss_fftr.cc")
+    if(CONFIG_MUSE_WAKE_SPIKE2)
+        # Bench-only wake-word spike 2: microWakeWord tiny model.
+        list(APPEND srcs "muse_wakespike2.cpp" ${muse_microfrontend_srcs})
+    endif()
+    if(CONFIG_MUSE_WAKE)
+        # Seamless wake (the shipped feature): the same pipeline on
+        # the live microphone, behind the settings/power/idle gate.
+        list(APPEND srcs "muse_wake.cpp" ${muse_microfrontend_srcs})
+    endif()
+    if(CONFIG_MUSE_MEETUP)
+        # Meeting upload (1123p): sealed segments archived to the
+        # owner's VM over Link's daemon requests (POST /fs/write).
+        list(APPEND srcs "muse_meetup.c")
+    endif()
+    # The character is the frame library (muse_frames.c) over a black
+    # backing canvas; there is no procedural pixel renderer anymore
+    # (removed 2026-11-23, Hugh: the pixel style goes entirely).
     if(CONFIG_MUSE_BOARD_WAVESHARE_S3_175C)
         list(APPEND srcs "boards/board_waveshare_s3_175c.c" "boards/muse_lcd_bands.c")
     elseif(CONFIG_MUSE_BOARD_WAVESHARE_S3_216)
@@ -110,7 +148,7 @@ if(CONFIG_MUSE_ENABLED)
 elseif(CONFIG_HOMEHUB_VOICE)
     # The Voice PE board uses just the Hatch voice session; the project's main/
     # voice_muse_chat.c stands in for the Muse settings, Wi-Fi and Link hooks.
-    list(APPEND srcs "muse_chat.c" "muse_account_api.c" "muse_chat_session.cpp" "muse_chat_text.c" "muse_text.c")
+    list(APPEND srcs "muse_chat.c" "muse_account_api.c" "muse_chat_session.cpp" "muse_chat_text.c" "muse_text.c" "muse_wake_core.c")
     list(APPEND embed "test_reply.mp3")
     if(CONFIG_MUSE_REALTIME_VOICE)
         list(APPEND srcs "muse_voice_call.cpp" "muse_voice_call_core.c")
@@ -142,6 +180,41 @@ idf_component_register(
     REQUIRES esp_driver_gpio esp_driver_i2c
     PRIV_REQUIRES ${muse_priv_requires}
 )
+
+if(CONFIG_MUSE_WAKE_SPIKE2 OR CONFIG_MUSE_WAKE)
+    # Vendored microfrontend include roots: the lib sources include
+    # "tensorflow/lite/experimental/microfrontend/lib/*.h" verbatim,
+    # and fft.h includes "kiss_fft.h" / "tools/kiss_fftr.h".
+    target_include_directories(${COMPONENT_LIB} PRIVATE
+        "${COMPONENT_DIR}/microfrontend"
+        "${COMPONENT_DIR}/microfrontend/kissfft")
+    # TFLite Micro's headers and lib: requirements are resolved
+    # before Kconfig exists, so this cannot be a PRIV_REQUIRES;
+    # link the (rule-gated) component here instead.
+    idf_component_get_property(tflite_lib espressif__esp-tflite-micro COMPONENT_LIB)
+    target_link_libraries(${COMPONENT_LIB} PRIVATE ${tflite_lib})
+    # The frontend's *PopulateState helpers allocate their scratch
+    # (~11.4 KB) with plain malloc/calloc, which lands in internal
+    # RAM and starves the audio DMA setup. Rename just those calls
+    # in just those files to the active build's PSRAM wrappers (in
+    # muse_wakespike2.cpp or muse_wake.cpp); the vendored sources
+    # stay untouched.
+    if(CONFIG_MUSE_WAKE)
+        set(muse_wake_malloc_fn muse_wake_psram_malloc)
+        set(muse_wake_calloc_fn muse_wake_psram_calloc)
+    else()
+        set(muse_wake_malloc_fn muse_wake2_psram_malloc)
+        set(muse_wake_calloc_fn muse_wake2_psram_calloc)
+    endif()
+    set_source_files_properties(
+        "microfrontend/tensorflow/lite/experimental/microfrontend/lib/fft_util.cc"
+        "microfrontend/tensorflow/lite/experimental/microfrontend/lib/filterbank_util.cc"
+        "microfrontend/tensorflow/lite/experimental/microfrontend/lib/noise_reduction_util.cc"
+        "microfrontend/tensorflow/lite/experimental/microfrontend/lib/pcan_gain_control_util.cc"
+        "microfrontend/tensorflow/lite/experimental/microfrontend/lib/window_util.cc"
+        PROPERTIES COMPILE_DEFINITIONS
+        "malloc=${muse_wake_malloc_fn};calloc=${muse_wake_calloc_fn}")
+endif()
 
 if(CONFIG_MUSE_ENABLED)
     # LVGL spins forever on a failed assert unless LV_ASSERT_HANDLER is set,

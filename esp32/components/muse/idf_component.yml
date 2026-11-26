@@ -48,6 +48,12 @@ dependencies:
     version: "^3.0.0"
     rules:
       - if: "$CONFIG{MUSE_BOARD_ID} == \"waveshare_s3_175c\""
+  # The 1.75C's QMI8658 IMU (muse_imu.c): Waveshare's own component,
+  # the one their 04_Immersive_block example uses on this board.
+  waveshare/qmi8658:
+    version: "^2.0.0"
+    rules:
+      - if: "$CONFIG{MUSE_BOARD_ID} == \"waveshare_s3_175c\""
   waveshare/esp32_s3_touch_amoled_2_16:
     version: "^2.0.1"
     rules:
@@ -60,3 +66,20 @@ dependencies:
     version: "^2.0.1"
     rules:
       - if: "$CONFIG{MUSE_BOARD_ID} == \"sensecap_watcher\""
+  # WebRTC noise suppression for the 1.75C mic path (muse_audio.c calls
+  # esp_ns.h's ns_pro directly — the same WebRTC backend ESP-GMF's
+  # ai_ns element wraps, without the GMF pipeline machinery and with
+  # no model partition). Only that board's build pulls esp-sr in.
+  espressif/esp-sr:
+    version: "~2.6"
+    rules:
+      - if: "$CONFIG{MUSE_BOARD_ID} == \"waveshare_s3_175c\""
+  # TFLite Micro runtime for the wake-word spike 2 bench builds
+  # (muse_wakespike2.cpp). Rule-gated on the spike's always-defined
+  # string shadow (MUSE_WAKE_SPIKE2_DEP) so no release profile ever
+  # resolves or links it; the board-dependent bool itself cannot be
+  # evaluated by the component manager's pre-Kconfig pass.
+  espressif/esp-tflite-micro:
+    version: "1.4.3"
+    rules:
+      - if: "$CONFIG{MUSE_WAKE_SPIKE2_DEP} == \"y\""

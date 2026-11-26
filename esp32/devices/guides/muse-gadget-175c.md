@@ -31,18 +31,19 @@ page with the same three mode rows and the volume slider. Swiping left on
 the face opens Settings. Tapping the face only makes Muse happy; it opens
 nothing.
 
-- Voice call: tapping the top button starts or ends a live call; holding it
-  records a voice note that is sent on release. Replies are spoken aloud and
-  shown as captions.
+- Voice talk: hold the top button to record a voice note, sent on
+  release; replies are spoken aloud and shown as captions. A tap
+  does not dial: the live call is parked, so hold to talk.
 - Text replies: the owner holds the top button and speaks; replies appear as
   text on the screen only and are never played aloud. Keep answers short
   enough to read on a small round screen.
-- Meeting: entering this mode starts recording the room at once. The face
-  lies down, a red dot pulses in the corner, and the screen counts up the
-  recording time. Any press of the top button stops and saves; switching
-  modes stops it too. Recordings are WAV files stored only on the gadget
-  (about 50 minutes in total); nothing is uploaded, and Muse cannot fetch
-  them. The owner exports them over a USB cable later.
+- Meeting: the face asks first; nothing records until the owner taps
+  the on-screen Start button or presses the top button. A red dot
+  pulses and the screen counts up the time. To end: tap End meeting,
+  then press the top button to confirm; switching modes stops and
+  saves at once. Recordings are WAV files stored only on the gadget
+  (about 50 minutes in total); nothing is uploaded, and Muse cannot
+  fetch them. The owner exports them over USB later.
 
 ## Volume and the face
 

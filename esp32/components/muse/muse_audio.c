@@ -120,6 +120,36 @@ static float s_hpf_x1, s_hpf_y1;
 #define MIC_AGC_RELEASE 0.04f   /* per chunk when the gain goes up (~0.5 s) */
 #define MIC_LIMIT_KNEE 0.79f    /* soft-limiter knee, fraction of full scale */
 
+/* Downward expander ("gap ducking"), enhancement round 2026-11-20.
+ * A second ramped gain after the AGC's, ducking chunks whose post-AGC
+ * level sits under the threshold toward a shallow floor once a hold
+ * time has bridged phrase-internal gaps. The meter is the same
+ * pre-gain sumsq the AGC uses, plus the AGC gain — it never sees the
+ * expander's own gain, so the two cannot chase each other. An
+ * intra-chunk snap watches the partial chunk level: the moment a
+ * chunk proves itself speech, the ramp retargets to unity from the
+ * current point, so a word onset is ducked for ~2.5 ms, not a chunk.
+ *
+ * Offline tuning (dev/mic-enhance-offline.py, paired metrics on
+ * Hugh's raw notes + today's office recordings) set the threshold
+ * deliberately deep: post-AGC, soft genuine speech lives at
+ * -35..-45 dBFS, so a shallower threshold ducks quiet speech along
+ * with the pauses. At -44 dBFS every real onset in the test notes
+ * measures 0.00 dB loss, quiet-room pauses drop ~0.5 dB on average
+ * (long deep pauses by up to the floor), and in loud office chatter
+ * the expander simply never engages — the AGC has already normalized
+ * the chatter to speech level (frame p10 -25 dBFS), and no level key
+ * can separate it there. Default OFF for that reason, and because a
+ * far, quiet meeting talker can sit under the threshold: enable it
+ * for near-field voice-note use, not for meetings. */
+#define MIC_EXP_THRESHOLD_DBFS (-44.0f)
+#define MIC_EXP_FLOOR_DB (-9.0f)
+#define MIC_EXP_HOLD_CHUNKS 20      /* 400 ms at 20 ms chunks */
+#define MIC_EXP_DUCK 0.15f          /* per chunk toward the floor */
+#define MIC_EXP_SNAP_MIN 40         /* samples before the snap may fire */
+
+static bool s_exp_on;               /* console toggle, default off */
+
 typedef struct {
     float hp2_a;        /* second-pole high-pass coefficient */
     float hp2_x1, hp2_y1;
@@ -130,7 +160,36 @@ typedef struct {
     float gain_to;      /* the gain this chunk ramps toward */
     float sumsq;        /* the running chunk's EQ'd energy, pre-gain */
     int count;          /* samples in the running chunk */
+    float exp_from;     /* expander gain at the end of the previous chunk */
+    float exp_to;       /* expander gain this chunk ramps toward */
+    int exp_hold;       /* chunks of hold left before ducking may start */
+    bool exp_hot;       /* the snap fired during this chunk */
+    int exp_snap_i;     /* sample index of the latest snap, -1 for none */
 } mic_dsp_t;
+
+#define MIC_EXP_SNAP_RESTORE 80     /* samples: 5 ms snap restore ramp */
+
+/* The expander's gain at sample i of an n-sample chunk. After a snap
+ * the ramp restores from the snap point over MIC_EXP_SNAP_RESTORE
+ * samples (or what is left of the chunk), so the applied gain is
+ * continuous across the rebase — at the snap sample itself it is
+ * exactly the value the old ramp had reached — yet the onset is
+ * back at unity within 5 ms, not at the chunk's end. */
+static float mic_dsp_exp_gain_at(const mic_dsp_t *d, int i, int n)
+{
+    if (d->exp_snap_i >= 0) {
+        int span = n - d->exp_snap_i;
+        if (span > MIC_EXP_SNAP_RESTORE) {
+            span = MIC_EXP_SNAP_RESTORE;
+        }
+        float f = span > 0 ? (float)(i - d->exp_snap_i) / (float)span : 1.0f;
+        if (f > 1.0f) {
+            f = 1.0f;
+        }
+        return d->exp_from + (d->exp_to - d->exp_from) * f;
+    }
+    return d->exp_from + (d->exp_to - d->exp_from) * (float)(i + 1) / (float)n;
+}
 
 static void mic_dsp_reset(mic_dsp_t *d, float rate)
 {
@@ -145,6 +204,21 @@ static void mic_dsp_reset(mic_dsp_t *d, float rate)
     d->gain_from = d->gain_to = 1.0f;
     d->sumsq = 0.0f;
     d->count = 0;
+    d->exp_from = d->exp_to = 1.0f;
+    d->exp_hold = 0;
+    d->exp_hot = false;
+    d->exp_snap_i = -1;
+}
+
+static void mic_dsp_exp_set(mic_dsp_t *d, bool on)
+{
+    s_exp_on = on;
+    if (!on) {
+        d->exp_from = d->exp_to = 1.0f;
+        d->exp_hold = 0;
+        d->exp_hot = false;
+        d->exp_snap_i = -1;
+    }
 }
 
 static float mic_dsp_limit(float y)
@@ -174,7 +248,24 @@ static float mic_dsp_post(mic_dsp_t *d, float y, int i, int n)
     e += d->eq_k * (e - d->eq_lp2);
     d->sumsq += e * e;
     d->count++;
+    if (s_exp_on && d->count >= MIC_EXP_SNAP_MIN) {
+        /* Onset snap: this chunk's own partial post-AGC level already
+         * proves speech — retarget the expander ramp to unity from
+         * the gain the old ramp has reached at this very sample, so
+         * the applied gain never steps (see mic_dsp_exp_gain_at). */
+        float partial = 10.0f * log10f(d->sumsq / (float)d->count / (32768.0f * 32768.0f) + 1e-12f)
+                      + 20.0f * log10f(d->gain_to);
+        if (!d->exp_hot && partial >= MIC_EXP_THRESHOLD_DBFS) {
+            d->exp_from = mic_dsp_exp_gain_at(d, i, n);
+            d->exp_to = 1.0f;
+            d->exp_snap_i = i;
+            d->exp_hot = true;
+        }
+    }
     float g = d->gain_from + (d->gain_to - d->gain_from) * (float)(i + 1) / (float)n;
+    if (s_exp_on) {
+        g *= mic_dsp_exp_gain_at(d, i, n);
+    }
     return mic_dsp_limit(e * g);
 }
 
@@ -196,6 +287,27 @@ static void mic_dsp_chunk_end(mic_dsp_t *d)
         float next = d->gain_to + (desired - d->gain_to) * rate;
         d->gain_from = d->gain_to;
         d->gain_to = next;
+        if (s_exp_on) {
+            /* Expander: same meter as the AGC (pre-gain energy) plus
+             * the AGC gain now in effect. Speech (or a snap during the
+             * chunk) reloads the hold and restores unity at once;
+             * under the threshold the hold bridges phrase gaps first,
+             * then the gain ducks toward the floor a step per chunk. */
+            float post_db = 10.0f * log10f(d->sumsq / (float)d->count / (32768.0f * 32768.0f) + 1e-12f)
+                          + 20.0f * log10f(d->gain_to);
+            d->exp_from = d->exp_to;
+            if (d->exp_hot || post_db >= MIC_EXP_THRESHOLD_DBFS) {
+                d->exp_hold = MIC_EXP_HOLD_CHUNKS;
+                d->exp_to = 1.0f;
+            } else if (d->exp_hold > 0) {
+                d->exp_hold--;
+            } else {
+                float floor_lin = powf(10.0f, MIC_EXP_FLOOR_DB / 20.0f);
+                d->exp_to += (floor_lin - d->exp_to) * MIC_EXP_DUCK;
+            }
+            d->exp_hot = false;
+            d->exp_snap_i = -1;
+        }
     }
     d->sumsq = 0.0f;
     d->count = 0;
@@ -203,6 +315,131 @@ static void mic_dsp_chunk_end(mic_dsp_t *d)
 /* MIC_DSP_EXTRACT_END */
 
 static mic_dsp_t s_mic_dsp;
+#endif   /* CONFIG_MUSE_BOARD_WAVESHARE_S3_175C */
+
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+/*
+ * WebRTC noise suppression (enhancement round 2026-11-20), this board
+ * only. The algorithm is esp-sr's standalone WebRTC NS — the same
+ * backend ESP-GMF's ai_ns element wraps when configured for WebRTC —
+ * called directly through esp_ns.h: ns_pro_create gives the mild /
+ * medium / aggressive modes and needs no model partition. It sits on
+ * the selected mic channel after the shared 80 Hz high-pass and
+ * BEFORE the voice DSP block, so it hears the flattest spectrum (the
+ * +14 dB shelf would otherwise bias its noise estimate against the
+ * consonants it must preserve) and the shelf/AGC then work on the
+ * cleaned signal. Mode 0 (mild) is the shipped aggressiveness.
+ *
+ * ns_pro works on fixed 10 ms frames; a one-frame delay line keeps
+ * muse_audio_read's contract exact (every call returns as many
+ * samples as it took, ~10 ms late, the first frame zeros). All
+ * handle lifecycle happens at init or at a chunk boundary in the
+ * reader's own context — the console setters only flip flags, so a
+ * toggle can never race a ns_process in flight.
+ */
+#include <stdio.h>
+#include <string.h>
+
+#include "esp_ns.h"
+#include "esp_heap_caps.h"
+
+#define MIC_NS_FRAME 160        /* 10 ms at 16 kHz, ns_pro's only frame size */
+
+static ns_handle_t s_ns_handle;
+static bool s_ns_on;            /* processing engaged in the read path */
+static bool s_ns_want_on = true;
+static bool s_ns_failed;        /* create failed; setters clear this to retry */
+static int s_ns_mode;           /* 0 mild, 1 medium, 2 aggressive */
+static int s_ns_recreate_mode = -1;  /* >=0: swap handle for this mode at a chunk edge */
+static volatile int s_ns_set_gen;    /* bumped by every setter call */
+static bool s_exp_want_on;      /* expander toggle, applied at a chunk edge */
+static int16_t s_ns_stage[MIC_NS_FRAME];
+static int s_ns_stage_len;
+static int16_t s_ns_done[MIC_NS_FRAME];
+static int s_ns_done_pos;
+
+static void mic_ns_pipe_reset(void)
+{
+    memset(s_ns_stage, 0, sizeof(s_ns_stage));
+    memset(s_ns_done, 0, sizeof(s_ns_done));
+    s_ns_stage_len = 0;
+    s_ns_done_pos = 0;
+}
+
+/* Create the handle if needed; logs the internal-RAM cost once, the
+ * first time. Returns false (NS stays off) when creation fails. */
+static bool mic_ns_ensure(void)
+{
+    if (s_ns_handle) {
+        return true;
+    }
+    size_t free0 = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    size_t largest0 = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    s_ns_handle = ns_pro_create(10, s_ns_mode, MUSE_AUDIO_RATE);
+    if (!s_ns_handle) {
+        ESP_LOGE(TAG, "mic NS: ns_pro_create failed, NS off");
+        return false;
+    }
+    ESP_LOGI(TAG, "mic NS ready (mode %d): internal free %u -> %u, largest %u -> %u",
+             s_ns_mode, (unsigned)free0,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)largest0,
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    mic_ns_pipe_reset();
+    return true;
+}
+
+static int16_t mic_ns_feed(int16_t s)
+{
+    s_ns_stage[s_ns_stage_len++] = s;
+    if (s_ns_stage_len == MIC_NS_FRAME) {
+        ns_process(s_ns_handle, s_ns_stage, s_ns_done);
+        s_ns_stage_len = 0;
+        s_ns_done_pos = 0;
+    }
+    return s_ns_done[s_ns_done_pos++];
+}
+
+/* The setters only record intent — flags and a generation counter.
+ * The reader applies everything at a chunk edge in its own context,
+ * so a console command can never tear the DSP state mid-chunk or
+ * interleave with a handle create/destroy (review point, 2026-11-20). */
+void muse_audio_mic_ns_set(bool on)
+{
+    s_ns_want_on = on;
+    s_ns_failed = false;        /* a fresh toggle retries a failed create */
+    s_ns_set_gen++;
+    ESP_LOGI(TAG, "mic NS %s (applies at the next read)", on ? "on" : "off");
+}
+
+void muse_audio_mic_ns_mode_set(int mode)
+{
+    if (mode < 0) mode = 0;
+    if (mode > 2) mode = 2;
+    if (mode != s_ns_mode || !s_ns_handle) {
+        s_ns_recreate_mode = mode;   /* the request carries its mode */
+        s_ns_set_gen++;
+        ESP_LOGI(TAG, "mic NS mode %d (applies at the next read)", mode);
+    }
+}
+
+void muse_audio_mic_exp_set(bool on)
+{
+    s_exp_want_on = on;
+    ESP_LOGI(TAG, "mic expander %s (applies at the next read)", on ? "on" : "off");
+}
+
+void muse_audio_mic_print_status(void)
+{
+    printf("@micdsp {\"ns\":%s,\"ns_mode\":%d,\"ns_handle\":%s,\"exp\":%s,"
+           "\"int_free\":%u,\"int_largest\":%u,\"psram_free\":%u}\n",
+           s_ns_on ? "true" : "false", s_ns_mode,
+           s_ns_handle ? "true" : "false", s_exp_on ? "true" : "false",
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    fflush(stdout);
+}
 #endif   /* CONFIG_MUSE_BOARD_WAVESHARE_S3_175C */
 
 static void lock(void)
@@ -314,9 +551,31 @@ esp_err_t muse_audio_init(int volume, int mic_gain_db)
         /* A board-switched supply goes off again on any failure: nothing will
          * open the codecs, and the setters skip them while closed. */
         codec_power(true);
-        err = muse_board->audio_init(&s_spk, &s_mic);
-        if (err == ESP_OK && !(s_spk && (s_mic || muse_board->mic_read))) {
-            err = ESP_FAIL;
+        /* The board's codec bring-up allocates the I2S DMA in internal
+         * RAM, the scarcest thing at boot (see wait_link_settled in
+         * muse_app.c). If it fails with nothing created — both handles
+         * still NULL, so the BSP left no codec objects behind and a
+         * fresh attempt is clean — the usual cause is a transient
+         * allocation peak elsewhere, so try again shortly. A half-up
+         * bring-up (one handle set) is not retried: re-running it would
+         * stack a second codec object on the one that exists. */
+        for (int attempt = 1;; attempt++) {
+            ESP_LOGI(TAG, "codec init attempt %d: free internal %u, largest %u",
+                     attempt,
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+            err = muse_board->audio_init(&s_spk, &s_mic);
+            /* Retryable only when the bring-up itself failed and left
+             * nothing behind. A success return with handles missing is
+             * a broken board contract, not a memory transient: it keeps
+             * the old fail-at-once behaviour below. */
+            bool retryable = err != ESP_OK && !s_spk && !s_mic;
+            if (err == ESP_OK && !(s_spk && (s_mic || muse_board->mic_read))) {
+                err = ESP_FAIL;
+            }
+            if (err == ESP_OK || !retryable || attempt >= 3) break;
+            ESP_LOGW(TAG, "codec init failed (attempt %d); retrying", attempt);
+            vTaskDelay(pdMS_TO_TICKS(300));
         }
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "codec init failed");
@@ -340,6 +599,17 @@ esp_err_t muse_audio_init(int volume, int mic_gain_db)
     ESP_LOGI(TAG, "mic DSP on: hp2 %.0f Hz, shelf 2x%.0f dB over %.0f Hz, AGC to %.0f dBFS (gate %.0f, release %.2f)",
              MIC_HPF2_HZ, MIC_EQ_STAGE_DB, MIC_EQ_CORNER_HZ, MIC_AGC_TARGET_DBFS,
              MIC_AGC_GATE_DBFS, MIC_AGC_RELEASE);
+    /* NS handle up front, while the heap is still fresh: the create
+     * logs its internal-RAM cost. A failure here is not fatal — the
+     * read path stays unprocessed and a console toggle retries. */
+    s_ns_mode = 0;
+    s_ns_want_on = true;
+    if (!mic_ns_ensure()) {
+        s_ns_failed = true;
+    }
+    s_ns_on = s_ns_handle != NULL;
+    ESP_LOGI(TAG, "mic NS %s (mode %d), expander %s (default)",
+             s_ns_on ? "on" : "off", s_ns_mode, s_exp_on ? "on" : "off");
 #endif
 
     ESP_LOGI(TAG, "audio ready: %d Hz, %d ch, vol %d, mic gain %d dB", MUSE_AUDIO_RATE, CHANNELS, volume, mic_gain_db);
@@ -562,6 +832,60 @@ esp_err_t muse_audio_read(int16_t *mono, size_t frames)
         } else if (read_input(n) != ESP_OK) {
             return ESP_FAIL;
         }
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+        if (!direct) {
+            /* Enhanced path, this board only: the NS lifecycle turns
+             * at the chunk edge in this (the reader's) context, then
+             * pass A selects the channel, runs the shared high-pass
+             * and the WebRTC NS over the quantized stream; pass B is
+             * the voice DSP block over the cleaned samples. Other
+             * boards and the direct-mic path keep the loop below. */
+            int rmode = s_ns_recreate_mode;
+            if (rmode >= 0) {
+                s_ns_recreate_mode = -1;
+                if (s_ns_handle) {
+                    ns_destroy(s_ns_handle);
+                    s_ns_handle = NULL;
+                }
+                s_ns_mode = rmode;
+                s_ns_failed = false;
+                mic_ns_pipe_reset();
+            }
+            if (s_ns_want_on && !s_ns_handle && !s_ns_failed) {
+                int gen = s_ns_set_gen;
+                if (!mic_ns_ensure() && gen == s_ns_set_gen) {
+                    /* Latch only if no setter spoke during the create:
+                     * a fresh toggle is itself the retry request. */
+                    s_ns_failed = true;
+                }
+            }
+            if (s_exp_want_on != s_exp_on) {
+                mic_dsp_exp_set(&s_mic_dsp, s_exp_want_on);
+            }
+            bool ns_active = s_ns_want_on && s_ns_handle;
+            if (ns_active != s_ns_on) {
+                s_ns_on = ns_active;
+                mic_ns_pipe_reset();
+            }
+            for (size_t i = 0; i < n; i++) {
+                float x = muse_board->mic_slot < 0 ? 0.5f * ((float)s_in_stereo[2 * i] + (float)s_in_stereo[2 * i + 1])
+                                                   : (float)s_in_stereo[2 * i + muse_board->mic_slot];
+                float y = s_hpf_a * (s_hpf_y1 + x - s_hpf_x1);
+                s_hpf_x1 = x;
+                s_hpf_y1 = y;
+                int16_t q = (int16_t)(y > 32767 ? 32767 : (y < -32768 ? -32768 : y));
+                s_in_mono[i] = s_ns_on ? mic_ns_feed(q) : q;
+            }
+            for (size_t i = 0; i < n; i++) {
+                float y = mic_dsp_post(&s_mic_dsp, (float)s_in_mono[i], (int)i, (int)n);
+                mono[i] = (int16_t)(y > 32767 ? 32767 : (y < -32768 ? -32768 : y));
+            }
+            mic_dsp_chunk_end(&s_mic_dsp);
+            mono += n;
+            frames -= n;
+            continue;
+        }
+#endif
         for (size_t i = 0; i < n; i++) {
             float x = direct ? (float)mono[i] * s_mic_scale
                      : muse_board->mic_slot < 0 ? 0.5f * ((float)s_in_stereo[2 * i] + (float)s_in_stereo[2 * i + 1])
@@ -584,6 +908,83 @@ esp_err_t muse_audio_read(int16_t *mono, size_t frames)
     }
     return ESP_OK;
 }
+
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+/*
+ * Raw dual-channel capture for the mic bench (enhancement round
+ * 2026-11-20): reads the codec straight through read_input — no
+ * channel selection, no high-pass, no DSP, no NS — into a PSRAM
+ * buffer, then dumps the interleaved stereo as base64 between
+ * @micraw markers. This is the evidence source for dual-mic work:
+ * what the two capsules actually hear, before any processing
+ * decision. The mic has exactly one reader — the voice task, whose
+ * idle loop reads continuously — so this runs only from that task,
+ * via muse_voice_request_raw_capture, never from the console task
+ * (review point, 2026-11-20).
+ */
+#include "mbedtls/base64.h"
+
+void muse_audio_raw_capture(int seconds)
+{
+    if (seconds < 1) seconds = 1;
+    if (seconds > 10) seconds = 10;
+    if (!s_open) {
+        printf("@micraw.error codecs closed\n");
+        fflush(stdout);
+        return;
+    }
+    /* One second at a time: record a second into PSRAM, dump it,
+     * then record the next. A whole-take buffer does not fit — in
+     * the voice task's working state only ~150 KB of PSRAM is free —
+     * and the dump is far slower than real time anyway, so the take
+     * has dump-length gaps at the second boundaries. The offline
+     * analysis is per-second Welch statistics (band coherence and
+     * level differences), which gaps between seconds do not bias;
+     * nothing here claims a continuous timeline. */
+    int16_t *buf = heap_caps_malloc(MUSE_AUDIO_RATE * CHANNELS * sizeof(int16_t), MUSE_BIG_CAPS);
+    if (!buf) {
+        printf("@micraw.error no memory\n");
+        fflush(stdout);
+        return;
+    }
+    printf("@micraw.begin {\"seconds\":%d,\"rate\":%d,\"ch\":2,\"order\":\"LR\"}\n",
+           seconds, MUSE_AUDIO_RATE);
+    fflush(stdout);
+    for (int sec = 0; sec < seconds; sec++) {
+        size_t got = 0;
+        while (got < MUSE_AUDIO_RATE) {
+            size_t n = MUSE_AUDIO_RATE - got > MUSE_AUDIO_CHUNK ? MUSE_AUDIO_CHUNK : MUSE_AUDIO_RATE - got;
+            if (read_input(n) != ESP_OK) {
+                printf("@micraw.error read failed\n");
+                fflush(stdout);
+                free(buf);
+                return;
+            }
+            memcpy(buf + got * CHANNELS, s_in_stereo, n * CHANNELS * sizeof(int16_t));
+            got += n;
+        }
+        const uint8_t *raw = (const uint8_t *)buf;
+        size_t bytes = (size_t)MUSE_AUDIO_RATE * CHANNELS * sizeof(int16_t);
+        for (size_t off = 0; off < bytes; off += 384) {
+            size_t n = bytes - off > 384 ? 384 : bytes - off;
+            char b64[516];
+            size_t olen = 0;
+            if (mbedtls_base64_encode((unsigned char *)b64, sizeof(b64), &olen, raw + off, n) != 0) {
+                printf("@micraw.error encode\n");
+                fflush(stdout);
+                free(buf);
+                return;
+            }
+            b64[olen] = '\0';
+            printf("@micraw.data %s\n", b64);
+            fflush(stdout);
+        }
+    }
+    printf("@micraw.end\n");
+    fflush(stdout);
+    free(buf);
+}
+#endif   /* CONFIG_MUSE_BOARD_WAVESHARE_S3_175C */
 
 #if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
 /* Playback makeup chain, this board only: a fixed digital gain

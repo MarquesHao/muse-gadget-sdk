@@ -33,6 +33,7 @@
 #include "esp_sleep.h"
 #endif
 
+#include "muse_audio.h"
 #include "muse_battery.h"
 #include "muse_ble.h"
 #include "muse_board.h"
@@ -46,9 +47,21 @@
 #if !CONFIG_MUSE_UI_FREEINK
 #include "muse_settings_ui.h"   /* LVGL only; e-paper builds use FreeInk */
 #endif
+#include "muse_imu.h"
+#include "muse_standby_core.h"
 #include "muse_state.h"
 #include "muse_ui.h"
 #include "muse_voice.h"
+#ifdef CONFIG_MUSE_WAKE
+#include "muse_wake.h"
+#include "muse_meetup.h"
+#endif
+#ifdef CONFIG_MUSE_WAKE_SPIKE
+#include "muse_wakespike.h"
+#endif
+#ifdef CONFIG_MUSE_WAKE_SPIKE2
+#include "muse_wakespike2.h"
+#endif
 #include "muse_wifi.h"
 #if CONFIG_MUSE_VIDEO
 #include "muse_video.h"
@@ -61,6 +74,7 @@
 #include "boards/watcher_camera.h"
 #endif
 
+static bool s_serial_confirm_swallow;
 static atomic_uint s_touch_talk_events;
 
 void muse_input_touch_talk(bool pressed)
@@ -125,6 +139,11 @@ static esp_pm_lock_handle_t s_awake;   /* with s_cpu_pd: held whenever !s_cpu_lo
 static bool s_awake_held;
 #endif
 static volatile bool s_nap_now;   /* ">nap": asleep, as if on battery, nap without waiting WIFI_NAP_MS */
+static muse_standby_t s_standby;   /* the charging-upright standby decider (check_sleep) */
+static volatile int s_standby_force;   /* ">standby=on/off": bench override, 0 = auto */
+static bool s_standby_preview;   /* a forced standby ("Standby now") is holding */
+static uint32_t s_preview_pokes; /* the poke count when it engaged: a move is the exit */
+static bool s_slept_auto;   /* the current sleep is an auto-sleep: only those may wake into standby */
 
 static void post(muse_ptt_t type, bool wake)
 {
@@ -446,21 +465,205 @@ static void watcher_buttons(unsigned ev)
 }
 #endif
 
-/* A pairing prompt wakes the screen and keeps it on; otherwise idle sleeps. */
+/* Pairing keeps the screen on; otherwise idle sleeps. The pairing
+ * states all count, not just the confirm prompt: an unpaired gadget
+ * that idle-sleeps keeps advertising (the controller works through
+ * light sleep) but its ATT server stops answering (the host does
+ * not), so the phone finds the gadget and then cannot pair with it —
+ * Hugh hit exactly that after the 2026-11-20 unpair, and the bench
+ * reproduced it (MTU exchange dead while asleep, alive once poked).
+ * An unpaired gadget's only job is to be pairable, which is also
+ * what the boot log promises ("always on while unpaired"). */
+/* Publish the standby state the decider reached. Leaving standby
+ * counts as activity — the idle countdown restarts from full — except
+ * when the exit is a manual sleep: that exit is the sleep itself. */
+static void standby_publish(bool on, bool poke)
+{
+    if (on == muse_state_standby()) {
+        return;
+    }
+    muse_state_set_standby(on);
+    ESP_LOGI(TAG, "standby %s (plugged in, upright: the screen stays on)", on ? "on" : "off");
+    if (!on && poke) {
+        muse_state_poke();
+    }
+}
+
+/* Standby decision observability (Hugh, 2026-11-24: "sometimes it
+ * never engages" — the entry chain gets a paper trail instead of
+ * guesses). sdiag logs the decider's input mask and state whenever
+ * the mask or the state changes, a heartbeat while it is arming,
+ * and a "miss" line when the plain auto-sleep fires with the switch
+ * on — the veto bits and the live tilt at that moment. Quiet
+ * otherwise: a quiet idle gadget logs nothing. */
+static uint8_t s_sdiag_mask = 0xFF;
+static muse_standby_state_t s_sdiag_state = MUSE_STANDBY_OFF;
+static uint32_t s_sdiag_hb_ms;
+static bool s_sdiag_prompt_logged;
+
+static void sdiag(const muse_standby_in_t *in, muse_standby_state_t st, uint32_t now_ms, bool wake)
+{
+    uint8_t mask = (in->plugged ? 1 : 0) | (in->upright ? 2 : 0) | (in->due ? 4 : 0)
+                 | (in->active ? 8 : 0) | (in->asleep ? 16 : 0) | (wake ? 32 : 0);
+    bool changed = mask != s_sdiag_mask || st != s_sdiag_state;
+    if (!changed) {
+        if (st != MUSE_STANDBY_HOLD || now_ms - s_sdiag_hb_ms < 5000) {
+            return;
+        }
+    }
+    s_sdiag_mask = mask;
+    s_sdiag_state = st;
+    s_sdiag_hb_ms = now_ms;
+    float tilt = -1.0f;
+    (void)muse_imu_tilt_deg(&tilt);
+    ESP_LOGI(TAG, "sdiag P%d U%d D%d A%d S%d W%d tilt %.1f -> %s arm %u grace %u",
+             in->plugged ? 1 : 0, in->upright ? 1 : 0, in->due ? 1 : 0,
+             in->active ? 1 : 0, in->asleep ? 1 : 0, wake ? 1 : 0,
+             (double)tilt, st == MUSE_STANDBY_ON ? "ON" : st == MUSE_STANDBY_HOLD ? "HOLD" : "OFF",
+             s_standby.arm_valid ? now_ms - s_standby.arm_since : 0,
+             s_standby.grace_valid ? now_ms - s_standby.grace_since : 0);
+}
+
 static void check_sleep(void)
 {
+    if (!muse_state_asleep()) {
+        s_slept_auto = false;   /* any wake ends the auto-sleep's wake-into-standby offer */
+    }
+    /* "Standby now" (the Sleep page's preview button, or the bench's
+     * ">standby=now"): consumed here, once. The branches below that
+     * keep the screen for pairing or a call return before it is
+     * acted on, so a request they drop is gone — it must not fire
+     * later, stale — and the settings gate refuses it while the
+     * feature is switched off. */
+    bool standby_now = muse_state_take_standby_now();
     muse_ble_status_t ble;
     muse_ble_status(&ble);
-    bool prompt = ble.passkey || muse_link_state() == MUSE_LINK_CONFIRM;
+    muse_link_state_t link = muse_link_state();
+    bool prompt = ble.passkey || link == MUSE_LINK_CONFIRM
+                  || link == MUSE_LINK_UNPAIRED || link == MUSE_LINK_PAIRING;
     if (prompt) {
+        muse_standby_reset(&s_standby);
+        s_standby_preview = false;
+        standby_publish(false, false);
+        if (!s_sdiag_prompt_logged) {
+            s_sdiag_prompt_logged = true;
+            ESP_LOGI(TAG, "sdiag veto=pairing-prompt (decider held reset while it lasts)");
+        }
         set_asleep(false, "pairing");
         return;
     }
-    if (muse_voice_in_call()) return;
+    s_sdiag_prompt_logged = false;
+    if (muse_voice_in_call()) {
+        muse_standby_reset(&s_standby);
+        s_standby_preview = false;
+        standby_publish(false, false);
+        return;
+    }
+    if (!muse_settings_standby_on() && s_standby_force == 0) {
+        /* Standby switched off on the Sleep settings page (Hugh,
+         * 2026-11-23): the feature steps aside entirely — the sleep
+         * below is a plain auto-sleep and no wake into standby is
+         * offered on the other side of it. The bench force override
+         * still outranks the setting: it exists to exercise the
+         * decider itself, settings gate and all. */
+        muse_standby_reset(&s_standby);
+        s_standby_preview = false;
+        standby_publish(false, false);
+        int after_off = muse_settings_sleep_s();
+        float mode_off;
+        if (after_off && !muse_state_asleep() && muse_state_mode(&mode_off) == MUSE_MODE_IDLE
+            && muse_state_idle_secs() > after_off) {
+            set_asleep(true, "auto-sleep");
+        }
+        return;
+    }
     int after = muse_settings_sleep_s();
     float mode_t;
-    if (after && !muse_state_asleep() && muse_state_mode(&mode_t) == MUSE_MODE_IDLE
-        && muse_state_idle_secs() > after) {
+    bool due = after && !muse_state_asleep() && muse_state_mode(&mode_t) == MUSE_MODE_IDLE
+               && muse_state_idle_secs() > after;
+
+    /* Charging-and-upright standby (Hugh, 2026-11-22): at the sleep
+     * moment, a gadget that is plugged in and standing upright shows
+     * the sleeping face at the standby brightness (a Sleep-page
+     * percentage of the normal brightness, 50% by default) instead
+     * of going dark.
+     * The decider (muse_standby_core) wants the candidate held a few
+     * seconds first; while it holds, this sleep waits — and if the
+     * candidate breaks, the sleep below fires as it always did. A
+     * meeting recording pokes as it goes, so `due` never arrives
+     * mid-recording; the flow states are named anyway, so a standby
+     * can never cover the end-confirm. */
+    int meet = muse_state_meeting_ui();
+    bool was_on = muse_state_standby();
+    bool asleep = muse_state_asleep();
+    /* Wake-into-standby (2026-11-23 audit): a gadget that auto-slept
+     * in the dark and is then plugged in and stood up has no other
+     * way back — nothing wakes it for a charger — yet standby is
+     * exactly where it belongs. So for an auto-sleep only, feed the
+     * decider as if the sleep moment were still arriving; plugged +
+     * upright held for the usual arming then engages it, and the
+     * gadget is woken into it below. A manual sleep is fed as asleep:
+     * Hugh put it to sleep on purpose, it stays dark. */
+    bool wake_candidate = asleep && s_slept_auto;
+    muse_standby_in_t in = {
+        .plugged = muse_state_power().usb,
+        .upright = muse_imu_upright(),
+        .due = due || wake_candidate,
+        .active = muse_state_recording() || meet == MUSE_MEET_UI_RECORDING || meet == MUSE_MEET_UI_CONFIRM,
+        .asleep = asleep && !wake_candidate,
+    };
+    if (s_standby_force > 0) {
+        in.plugged = in.upright = in.due = true;   /* the bench has no hands to stand it up */
+    } else if (s_standby_force < 0) {
+        in.plugged = false;
+    }
+    /* The forced preview (Hugh, 2026-11-23): "Standby now", for a
+     * gadget whose desk tilt never lines the natural candidate up.
+     * Engaging ignores the plug and posture gates; while it holds,
+     * those gates are fed as met, and `due` is fed as "no
+     * interaction yet": the poke count recorded at entry is the
+     * interaction test, so the tap that pressed the button (already
+     * counted by then) does not end it, and the next tap or press
+     * does. Leaving IDLE ends it too, as it does a natural standby.
+     * Unplugging does not: looking at the effect is the point. An
+     * active state or a sleep still ends it, through the decider. */
+    if (standby_now && muse_settings_standby_on() && !in.active && !asleep) {
+        muse_standby_force(&s_standby);
+        s_standby_preview = true;
+        s_preview_pokes = muse_state_poke_count();
+        ESP_LOGI(TAG, "standby now: forced preview (plug and posture gates skipped)");
+    }
+    if (s_standby_preview) {
+        in.plugged = true;
+        in.upright = true;
+        in.due = muse_state_poke_count() == s_preview_pokes
+                 && muse_state_mode(NULL) == MUSE_MODE_IDLE;
+    }
+    muse_standby_state_t st = muse_standby_tick(&s_standby, &in, (uint32_t)(esp_timer_get_time() / 1000));
+    sdiag(&in, st, (uint32_t)(esp_timer_get_time() / 1000), wake_candidate);
+    if (s_standby_preview && st != MUSE_STANDBY_ON) {
+        s_standby_preview = false;   /* the decider ended it: back to natural rules */
+    }
+    if (st == MUSE_STANDBY_ON && asleep) {
+        set_asleep(false, "standby wake");   /* engaged in the dark: wake into it */
+    }
+    standby_publish(st == MUSE_STANDBY_ON, !in.asleep);
+    if (st != MUSE_STANDBY_OFF) {
+        return;   /* standby, or arming for it: not this sleep */
+    }
+    if (was_on) {
+        /* Leaving standby poked the idle countdown (standby_publish),
+         * but `due` was computed before the poke: sleeping on it here
+         * would undo the restart the decider's contract promises.
+         * The next ticks see the fresh countdown and sleep on time. */
+        return;
+    }
+    if (due) {
+        float tilt = -1.0f;
+        (void)muse_imu_tilt_deg(&tilt);
+        ESP_LOGI(TAG, "sdiag miss: plain auto-sleep with standby on (P%d U%d tilt %.1f, meet %d)",
+                 in.plugged ? 1 : 0, in.upright ? 1 : 0, (double)tilt, meet);
+        s_slept_auto = true;   /* only an auto-sleep may wake into standby */
         set_asleep(true, "auto-sleep");
     }
 }
@@ -859,19 +1062,28 @@ static void set_face(const char *name)
 /*
  * Bench: switches the gadget mode ("mode=meeting") exactly as the quick
  * settings mode rows do — the same persisted setter, so the voice loop
- * picks the change up on its next pass: entering meeting starts a
- * recording on its own, leaving it stops and saves the recording. This
- * is a test channel for driving the meeting flow without fingers; it
- * adds no behaviour of its own.
+ * picks the change up on its next pass: entering meeting lands on the
+ * ASK prompt (Hugh's flow, 2026-11-22), leaving it mid-recording stops
+ * and saves. This is a test channel for driving the meeting flow
+ * without fingers; it adds no behaviour of its own.
+ *
+ * The voice mode's token is "talk": "call" is refused with a note,
+ * because the realtime dial is sealed off (Hugh, 2026-11-22) while
+ * the mode itself — hold to talk, spoken replies — stays offered.
  */
 static void set_gadget_mode(const char *name)
 {
     static const char *const names[MUSE_GADGET_MODE_COUNT] = {
-        [MUSE_GADGET_MODE_CALL] = "call",
+        [MUSE_GADGET_MODE_CALL] = "talk",
         [MUSE_GADGET_MODE_TEXT] = "text",
         [MUSE_GADGET_MODE_MEETING] = "meeting",
     };
     muse_state_poke();
+    if (!strcmp(name, "call")) {
+        printf("@mode.error \"call\" (tap-to-call) is sealed (parked 2026-11-22); the voice mode is \"talk\": talk text meeting\n");
+        fflush(stdout);
+        return;
+    }
     for (int m = 0; m < MUSE_GADGET_MODE_COUNT; m++) {
         if (!strcmp(name, names[m])) {
             muse_settings_set_gadget_mode(m);
@@ -880,7 +1092,7 @@ static void set_gadget_mode(const char *name)
             return;
         }
     }
-    printf("@mode.error unknown mode \"%s\": call text meeting\n", name);
+    printf("@mode.error unknown mode \"%s\": talk text meeting\n", name);
     fflush(stdout);
 }
 
@@ -929,6 +1141,18 @@ static bool console_command(char *line, bool whole)
         muse_meeting_console_list();
         return true;
     }
+    if (!strcmp(line, "meet.start") || !strcmp(line, "meet.end")) {
+        /* Bench stand-ins for the meeting band's button (Hugh's flow,
+         * 2026-11-22): the same requests the button posts, so the
+         * whole entry flow can be driven without fingers. Ending
+         * still needs its second step — the top key confirms, which
+         * the bench sends as its usual key. */
+        muse_state_poke();
+        muse_state_meeting_request(line[5] == 's' ? MUSE_MEET_REQ_START : MUSE_MEET_REQ_END_ASK);
+        printf("@meet.flow {\"ui\":%d}\n", muse_state_meeting_ui());
+        fflush(stdout);
+        return true;
+    }
     if (!strncmp(line, "meet.dump=", 10)) {
         if (!muse_meeting_console_dump(atoi(line + 10))) {
             printf("@meet.error no such recording\n");
@@ -936,6 +1160,73 @@ static bool console_command(char *line, bool whole)
         }
         return true;
     }
+    if (!strncmp(line, "meet.del=", 9)) {
+        /* Strict on purpose: this is the one destructive console
+         * command, and atoi("1junk") == 1 would silently delete
+         * MEET0001.WAV. The argument must be decimal digits only —
+         * no sign, no spaces, no trailing junk (strtol would accept
+         * all three) — forming 1..9999, the module's index range. */
+        const char *arg = line + 9;
+        long v = 0;
+        bool digits = arg[0] != '\0';
+        for (int i = 0; digits && arg[i]; i++) {
+            if (arg[i] < '0' || arg[i] > '9') {
+                digits = false;
+            } else {
+                v = v * 10 + (arg[i] - '0');
+                if (v > 9999) {
+                    digits = false;
+                }
+            }
+        }
+        if (!digits || v < 1) {
+            printf("@meet.error bad recording index\n");
+            fflush(stdout);
+        } else {
+            muse_meeting_console_delete((int)v);
+        }
+        return true;
+    }
+    if (!strcmp(line, "meet.clear")) {
+        muse_meeting_console_clear();
+        return true;
+    }
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+    /* Mic enhancement bench (2026-11-20): NS / expander toggles, a
+     * status readout, and the raw dual-channel capture. The toggles
+     * only flip flags in muse_audio; the read path applies them at a
+     * chunk edge, so nothing here can race the stream. */
+    if (!strncmp(line, "mic.ns=", 7)) {
+        muse_audio_mic_ns_set(line[7] == '1');
+        printf("@mic.ns %s\n", line[7] == '1' ? "on" : "off");
+        fflush(stdout);
+        return true;
+    }
+    if (!strncmp(line, "mic.nsmode=", 11)) {
+        muse_audio_mic_ns_mode_set(atoi(line + 11));
+        printf("@mic.nsmode %d\n", atoi(line + 11));
+        fflush(stdout);
+        return true;
+    }
+    if (!strncmp(line, "mic.exp=", 8)) {
+        muse_audio_mic_exp_set(line[8] == '1');
+        printf("@mic.exp %s\n", line[8] == '1' ? "on" : "off");
+        fflush(stdout);
+        return true;
+    }
+    if (!strcmp(line, "mic.dsp")) {
+        muse_audio_mic_print_status();
+        return true;
+    }
+    if (!strncmp(line, "mic.raw=", 8)) {
+        /* Serviced by the voice task when idle (it owns the mic),
+         * like test.loopback — never read from this task. */
+        muse_voice_request_raw_capture(atoi(line + 8));
+        printf("@mic.raw queued\n");
+        fflush(stdout);
+        return true;
+    }
+#endif
     if (!strncmp(line, "mode=", 5)) {
         set_gadget_mode(line + 5);
         return true;
@@ -977,7 +1268,216 @@ static bool console_command(char *line, bool whole)
         s_nap_now = true;
         return true;
     }
+    if (!strcmp(line, "imu")) {
+        /* The posture bench: raw acceleration in g (x toward the
+         * face's bottom, y toward its right, z into the face) and the
+         * latched verdict the standby decider sees. */
+        float x, y, z;
+        if (muse_imu_accel(&x, &y, &z)) {
+            printf("@imu {\"x\":%.3f,\"y\":%.3f,\"z\":%.3f,\"upright\":%s}\n",
+                   (double)x, (double)y, (double)z, muse_imu_upright() ? "true" : "false");
+        } else {
+            printf("@imu.error no IMU on this board\n");
+        }
+        fflush(stdout);
+        return true;
+    }
+    if (!strncmp(line, "imu.tilt=", 9)) {
+        /* The bench's posture synthesizer: feed the latch a still
+         * sample at this tilt (degrees from upright) so the standby
+         * entry cone can be swept hands-free; "off" (or any text)
+         * hands the real sensor back. The latch and the decider
+         * still run for real — only the sample is synthetic. */
+        const char *v = line + 9;
+        char *end = NULL;
+        float deg = strtof(v, &end);
+        if (end != v) {
+            muse_imu_bench_tilt(deg);
+            printf("@imu.tilt %.1f\n", (double)deg);
+        } else {
+            muse_imu_bench_tilt(-1.0f);
+            printf("@imu.tilt off\n");
+        }
+        fflush(stdout);
+        return true;
+    }
+    if (!strncmp(line, "standby=", 8)) {
+        /* Bench override for the charging-upright standby: "on"
+         * feeds the decider a plugged-in, upright, due candidate
+         * (the bench has no hands); the active and asleep vetoes
+         * still apply. "off" vetoes it, "auto" hands it back. */
+        const char *v = line + 8;
+        if (!strcmp(v, "on")) {
+            s_standby_force = 1;
+        } else if (!strcmp(v, "off")) {
+            s_standby_force = -1;
+        } else if (!strcmp(v, "auto")) {
+            s_standby_force = 0;
+        } else if (!strcmp(v, "now")) {
+            /* The Sleep page's "Standby now" button, verbatim: the
+             * same one-shot request, the same settings gate — the
+             * bench proves the forced preview hands-free. */
+            muse_state_request_standby_now();
+        } else {
+            printf("@standby.error on off auto now\n");
+            fflush(stdout);
+            return true;
+        }
+        printf("@standby.force %s\n", v);
+        fflush(stdout);
+        return true;
+    }
+#ifdef CONFIG_MUSE_WAKE
+    if (!strncmp(line, "wake.", 5)) {
+        /* Seamless wake (the shipped feature): stats/memprobe/
+         * simulate/cutoff for the bench. See muse_wake.cpp. */
+        return muse_wake_command(line + 5);
+    }
+#endif
+#ifdef CONFIG_MUSE_MEETUP
+    if (!strncmp(line, "meetup.", 7)) {
+        /* Meeting upload (1123p): channel probe and uploader
+         * stats. See muse_meetup.c. */
+        return muse_meetup_command(line + 7);
+    }
+#endif
+#ifdef CONFIG_MUSE_WAKE_SPIKE
+    if (!strncmp(line, "wake.", 5)) {
+        /* Wake-word spike (bench overlay only): MultiNet English
+         * feasibility — init/stats/memprobe/clean and the raw PCM
+         * intake behind begin=. See muse_wakespike.c. */
+        return muse_wakespike_command(line + 5);
+    }
+#endif
+#ifdef CONFIG_MUSE_WAKE_SPIKE2
+    if (!strncmp(line, "wake2.", 6)) {
+        /* Wake-word spike 2 (bench overlay only): microWakeWord
+         * tiny-model feasibility — init/stats/memprobe and the raw
+         * PCM intake behind begin=. See muse_wakespike2.cpp. */
+        return muse_wakespike2_command(line + 6);
+    }
+#endif
+    if (!strncmp(line, "set.standby=", 12)) {
+        /* The bench's handle on the real Sleep-page settings — the
+         * same NVS-backed setters a finger drives — so the off gate
+         * can be proven end to end without hands. */
+        const char *v = line + 12;
+        if (!strcmp(v, "on")) {
+            muse_settings_set_standby_on(true);
+        } else if (!strcmp(v, "off")) {
+            muse_settings_set_standby_on(false);
+        } else {
+            printf("@set.standby.error on off\n");
+            fflush(stdout);
+            return true;
+        }
+        printf("@set.standby %s\n", v);
+        fflush(stdout);
+        return true;
+    }
+    if (!strncmp(line, "set.standbybr=", 14)) {
+        muse_settings_set_standby_brightness(atoi(line + 14));
+        printf("@set.standbybr %d\n", muse_settings_standby_brightness());
+        fflush(stdout);
+        return true;
+    }
+    if (!strncmp(line, "set.sleep=", 10)) {
+        /* Same bench handle for the idle timer: the real NVS-backed
+         * setter the Screen page's rows drive, so a changed timer
+         * and its persistence are provable hands-free. */
+        muse_settings_set_sleep_s(atoi(line + 10));
+        printf("@set.sleep %d\n", muse_settings_sleep_s());
+        fflush(stdout);
+        return true;
+    }
+    if (!strncmp(line, "set.bright=", 11)) {
+        /* Same bench handle for the screen brightness: the real
+         * NVS-backed setter both settings sliders and the quick
+         * tile drive, so a change, the panel following it and its
+         * persistence are provable hands-free. */
+        muse_settings_set_brightness(atoi(line + 11));
+        printf("@set.bright %d\n", muse_settings_brightness());
+        fflush(stdout);
+        return true;
+    }
+    if (!strncmp(line, "set.speaker=", 12)) {
+        /* Same bench handle for the speaker switch: the real
+         * NVS-backed setter the Sound page's switch, the face's
+         * hold-to-mute and the quick tile's toggle all drive, so
+         * muting (and the volume surviving it) is provable
+         * hands-free. */
+        const char *v = line + 12;
+        if (!strcmp(v, "on")) {
+            muse_settings_set_speaker_on(true);
+        } else if (!strcmp(v, "off")) {
+            muse_settings_set_speaker_on(false);
+        } else {
+            printf("@set.speaker.error on off\n");
+            fflush(stdout);
+            return true;
+        }
+        printf("@set.speaker %s\n", v);
+        fflush(stdout);
+        return true;
+    }
+    if (!strncmp(line, "set.vol=", 8)) {
+        /* Same bench handle for the volume: the real NVS-backed
+         * setter both volume sliders drive. */
+        muse_settings_set_volume(atoi(line + 8));
+        printf("@set.vol %d\n", muse_settings_volume());
+        fflush(stdout);
+        return true;
+    }
+    if (!strncmp(line, "set.wake=", 9)) {
+        /* Same bench handle for the seamless-wake switch: the real
+         * NVS-backed setter the Wake page's switch drives. The
+         * feature itself is not built yet — this proves the setting
+         * and its persistence hands-free, nothing more. */
+        const char *v = line + 9;
+        if (!strcmp(v, "on")) {
+            muse_settings_set_wake_on(true);
+        } else if (!strcmp(v, "off")) {
+            muse_settings_set_wake_on(false);
+        } else {
+            printf("@set.wake.error on off\n");
+            fflush(stdout);
+            return true;
+        }
+        printf("@set.wake %s\n", v);
+        fflush(stdout);
+        return true;
+    }
+    if (!strncmp(line, "set.wakemode=", 13)) {
+        /* Same bench handle for the wake mode (0 = fixed wake word,
+         * 1 = hear Muse, then judge): the real NVS-backed setter
+         * the Wake page's mode rows drive. */
+        muse_settings_set_wake_mode(atoi(line + 13));
+        printf("@set.wakemode %d\n", muse_settings_wake_mode());
+        fflush(stdout);
+        return true;
+    }
+    if (!strncmp(line, "set.wakeword=", 13)) {
+        /* Same bench handle for the wake word (0 = Hello Muse,
+         * 1 = Muse, hello, 2 = Hi Muse): the real NVS-backed
+         * setter the Wake page's word rows drive. */
+        muse_settings_set_wake_word(atoi(line + 13));
+        printf("@set.wakeword %d\n", muse_settings_wake_word());
+        fflush(stdout);
+        return true;
+    }
 #if LV_USE_SNAPSHOT
+    if (!strcmp(line, "ui.band")) {
+        /* The LVGL task prints the dialog band's state (see
+         * muse_ui_bench_band): the mode-switch prompt check. */
+        muse_ui_bench_band();
+        return true;
+    }
+    if (!strcmp(line, "ui.page")) {
+        /* The LVGL task prints the active tile (see
+         * muse_ui_bench_page_probe): the standby page-restore check. */
+        muse_ui_bench_page_probe();
+        return true;
+    }
     if (!strcmp(line, "ui.demo=1") || !strcmp(line, "ui.demo=0")) {
         muse_ui_bench_demo(!strcmp(line, "ui.demo=1"));
         return true;
@@ -990,7 +1490,7 @@ static bool console_command(char *line, bool whole)
         if (muse_settings_ui_bench_open(line + 12)) {
             muse_ui_bench_page(true);
         } else {
-            printf("@ui.error unknown settings page \"%s\": home wifi muse ble sound sleep battery power\n", line + 12);
+            printf("@ui.error unknown settings page \"%s\": home wifi muse ble sound sleep battery power wake\n", line + 12);
             fflush(stdout);
         }
         return true;
@@ -1024,6 +1524,8 @@ static bool console_command(char *line, bool whole)
 /*
  * Bench testing over the USB cable: 'd' / 'u' act as the talk button going
  * down / up, so the voice path can be driven without a finger on the button;
+ * like the real button, a 'd' press first confirms a pending pairing if one
+ * is waiting (and then isn't a voice press at all);
  * 'm' plays a built-in MP3 through the reply decoder; 'a' / 's' press the
  * menu's Down / Select; 'p' sends a screenshot; 'z' / 'w' sleep and wake.
  * A line starting with '>' is a setup command, the same "key=value" text as
@@ -1064,7 +1566,23 @@ static void serial_task(void *arg)
             free(line);
         } else if (c == 'd' || c == 'u') {
             muse_state_poke();
-            post(c == 'd' ? MUSE_PTT_DOWN : MUSE_PTT_UP, false);
+            if (c == 'd') {
+                /* Mirror talk_button: a press first gets the chance to
+                 * confirm a pending pairing; only if it doesn't is it a
+                 * voice press. The matching 'u' of a consumed press is
+                 * swallowed too. A fresh press supersedes a swallow whose
+                 * release never arrived, so the flag can't go stale. */
+                s_serial_confirm_swallow = false;
+                if (muse_link_talk_press()) {
+                    s_serial_confirm_swallow = true;
+                } else {
+                    post(MUSE_PTT_DOWN, false);
+                }
+            } else if (s_serial_confirm_swallow) {
+                s_serial_confirm_swallow = false;
+            } else {
+                post(MUSE_PTT_UP, false);
+            }
         }
     }
 }
@@ -1082,6 +1600,15 @@ esp_err_t muse_input_start(QueueHandle_t queue)
     }
     /* Bench-test and setup console; the input still works if it can't start. */
     xTaskCreate(serial_task, "muse_serial", 3584, NULL, 5, NULL);
+#ifdef CONFIG_MUSE_WAKE
+    muse_wake_autostart();
+#endif
+#ifdef CONFIG_MUSE_WAKE_SPIKE
+    muse_wakespike_autostart();
+#endif
+#ifdef CONFIG_MUSE_WAKE_SPIKE2
+    muse_wakespike2_autostart();
+#endif
     return ESP_OK;
 }
 

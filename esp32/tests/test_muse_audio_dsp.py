@@ -52,6 +52,7 @@ SHELF_DB = {
 
 DRIVER = r"""
 #include <math.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -108,6 +109,7 @@ static void agc(double rms_db, int chunks)
 
 int main(int argc, char **argv)
 {
+    mic_dsp_exp_set(&d, false);   /* the block's expander stays off here */
     if (argc >= 3 && strcmp(argv[1], "shelf") == 0) {
         shelf(atoi(argv[2]), 6000.0);
     } else if (argc >= 4 && strcmp(argv[1], "agc") == 0) {

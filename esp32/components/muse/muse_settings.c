@@ -39,6 +39,11 @@ static struct {
     uint8_t mic_gain;
     uint8_t brightness;
     uint16_t sleep_s;
+    bool standby_on;
+    uint8_t standby_bright;
+    bool wake_on;
+    uint8_t wake_mode;
+    uint8_t wake_word;
     uint8_t text_size;
     bool wifi_on;
     bool ble_on;
@@ -55,6 +60,11 @@ static struct {
     .mic_gain = 30,
     .brightness = 100,
     .sleep_s = 120,
+    .standby_on = true,
+    .standby_bright = 20,   /* Hugh, 2026-11-24: 10% is too dark on this panel */
+    .wake_on = false,   /* seamless wake starts off; its settings predate the feature */
+    .wake_mode = MUSE_WAKE_MODE_WORD,
+    .wake_word = MUSE_WAKE_WORD_HELLO,
     .text_size = MUSE_TEXT_MEDIUM,
     .wifi_on = true,
 #if CONFIG_MUSE_GADGET_ZH
@@ -137,6 +147,15 @@ esp_err_t muse_settings_init(void)
 #endif
     load_u8("bright", &s.brightness);
     nvs_get_u16(s_nvs, "sleep_s", &s.sleep_s);
+    if (nvs_get_u8(s_nvs, "stby_on", &b) == ESP_OK) {
+        s.standby_on = b;
+    }
+    load_u8("stby_br", &s.standby_bright);
+    if (nvs_get_u8(s_nvs, "wake_on", &b) == ESP_OK) {
+        s.wake_on = b;
+    }
+    load_u8("wake_mode", &s.wake_mode);
+    load_u8("wake_word", &s.wake_word);
     load_u8("text_size", &s.text_size);
     if (nvs_get_u8(s_nvs, "wifi_on", &b) == ESP_OK) {
         s.wifi_on = b;
@@ -157,6 +176,9 @@ esp_err_t muse_settings_init(void)
     s.lang = clampi(s.lang, 0, MUSE_LANG_COUNT - 1);
     s.mic_gain = clampi(s.mic_gain, 0, MUSE_MIC_GAIN_MAX);
     s.brightness = clampi(s.brightness, 10, 100);
+    s.standby_bright = clampi(s.standby_bright, 10, 100);
+    s.wake_mode = clampi(s.wake_mode, 0, MUSE_WAKE_MODE_COUNT - 1);
+    s.wake_word = clampi(s.wake_word, 0, MUSE_WAKE_WORD_COUNT - 1);
     s.text_size = clampi(s.text_size, MUSE_TEXT_SMALL, MUSE_TEXT_LARGE);
 
     /* One-time migration (2026-11-16): a stored mic gain above the 30 dB
@@ -174,9 +196,10 @@ esp_err_t muse_settings_init(void)
         }
         save_u8("micgain_mig", 1);
     }
-    ESP_LOGI(TAG, "vol %d%s, mic %d dB, bright %d, sleep %ds, wifi %s (%s), ble %s, muse %s",
+    ESP_LOGI(TAG, "vol %d%s, mic %d dB, bright %d, sleep %ds, wifi %s (%s), ble %s, muse %s, wake %s mode %d word %d",
              s.volume, s.speaker_on ? "" : " (speaker off)", s.mic_gain, s.brightness, s.sleep_s, s.wifi_on ? "on" : "off",
-             "network saved by Link", s.ble_on ? "on" : "off", s.token[0] ? "token set" : "no token");
+             "network saved by Link", s.ble_on ? "on" : "off", s.token[0] ? "token set" : "no token",
+             s.wake_on ? "on" : "off", s.wake_mode, s.wake_word);
     return ESP_OK;
 }
 
@@ -190,6 +213,11 @@ bool muse_settings_speaker_on(void) { return s.speaker_on; }
 int muse_settings_mic_gain(void) { return s.mic_gain; }
 int muse_settings_brightness(void) { return s.brightness; }
 int muse_settings_sleep_s(void) { return s.sleep_s; }
+bool muse_settings_standby_on(void) { return s.standby_on; }
+int muse_settings_standby_brightness(void) { return s.standby_bright; }
+bool muse_settings_wake_on(void) { return s.wake_on; }
+int muse_settings_wake_mode(void) { return s.wake_mode; }
+int muse_settings_wake_word(void) { return s.wake_word; }
 int muse_settings_text_size(void) { return s.text_size; }
 bool muse_settings_wifi_on(void) { return s.wifi_on; }
 bool muse_settings_ble_on(void) { return s.ble_on; }
@@ -289,6 +317,43 @@ void muse_settings_set_sleep_s(int secs)
     nvs_set_u16(s_nvs, "sleep_s", s.sleep_s);
     nvs_commit(s_nvs);
     notify(MUSE_SETTING_SLEEP);
+}
+
+void muse_settings_set_standby_on(bool on)
+{
+    s.standby_on = on;
+    save_u8("stby_on", on);
+    notify(MUSE_SETTING_STANDBY);
+}
+
+void muse_settings_set_standby_brightness(int pct)
+{
+    s.standby_bright = clampi(pct, 10, 100);
+    save_u8("stby_br", s.standby_bright);
+    notify(MUSE_SETTING_STANDBY);
+}
+
+/* Stored only, for now: no listener acts on MUSE_SETTING_WAKE and
+ * nothing polls these yet — the wake round reads them when it lands. */
+void muse_settings_set_wake_on(bool on)
+{
+    s.wake_on = on;
+    save_u8("wake_on", on);
+    notify(MUSE_SETTING_WAKE);
+}
+
+void muse_settings_set_wake_mode(int mode)
+{
+    s.wake_mode = clampi(mode, 0, MUSE_WAKE_MODE_COUNT - 1);
+    save_u8("wake_mode", s.wake_mode);
+    notify(MUSE_SETTING_WAKE);
+}
+
+void muse_settings_set_wake_word(int word)
+{
+    s.wake_word = clampi(word, 0, MUSE_WAKE_WORD_COUNT - 1);
+    save_u8("wake_word", s.wake_word);
+    notify(MUSE_SETTING_WAKE);
 }
 
 void muse_settings_set_text_size(int size)

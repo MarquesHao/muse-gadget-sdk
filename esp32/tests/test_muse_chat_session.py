@@ -45,6 +45,7 @@ class ChatSession(unittest.TestCase):
 #include "cJSON.h"
 #include "minimp3.h"
 #include "muse_chat_priv.h"
+#include "muse_wake_core.h"
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
 #include "muse_review.h"
 #include "muse_text.h"
@@ -55,6 +56,8 @@ class ChatSession(unittest.TestCase):
 static turn_t s_turn;
 static pending_t s_pending;
 static std::atomic<bool> s_incoming{false};
+static std::atomic<bool> s_arm_judge{false};
+static char s_arm_note_msg[512];
 static std::atomic<bool> s_incoming_used{true};
 static char s_reply_shown[EV_TEXT];
 static int64_t s_last_seq, s_last_row_seq, s_marks[4];
@@ -864,8 +867,10 @@ int main(int argc, char **argv) {
         commands = [
             [*shlex.split(os.environ.get('CC', 'cc')), '-std=c11', *flags,
              '-c', str(JSON / 'cJSON.c'), '-o', str(out / 'cjson.o')],
+            [*shlex.split(os.environ.get('CC', 'cc')), '-std=c11', *flags,
+             '-c', str(ROOT / 'components/muse/muse_wake_core.c'), '-o', str(out / 'wakecore.o')],
             [*shlex.split(os.environ.get('CXX', 'c++')), '-std=gnu++17', *flags,
-             str(out / 'session.cpp'), str(out / 'cjson.o'), '-o', str(out / 'session')],
+             str(out / 'session.cpp'), str(out / 'cjson.o'), str(out / 'wakecore.o'), '-o', str(out / 'session')],
         ]
         # The Watcher keeps whole replies for review: the same handlers, with the
         # real review store and fake FreeRTOS/heap headers.
@@ -884,7 +889,7 @@ int main(int argc, char **argv) {
             [*shlex.split(os.environ.get('CC', 'cc')), '-std=gnu11', *flags, *watcher,
              '-c', str(ROOT / 'components/muse/muse_review.c'), '-o', str(out / 'review.o')],
             [*shlex.split(os.environ.get('CXX', 'c++')), '-std=gnu++17', *flags, *watcher,
-             str(out / 'session.cpp'), str(out / 'cjson.o'), str(out / 'review.o'), '-o', str(out / 'session-watcher')],
+             str(out / 'session.cpp'), str(out / 'cjson.o'), str(out / 'wakecore.o'), str(out / 'review.o'), '-o', str(out / 'session-watcher')],
         ]
         for command in commands:
             result = subprocess.run(command, capture_output=True, text=True)

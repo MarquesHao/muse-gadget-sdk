@@ -34,6 +34,7 @@
 #include "muse_ble.h"
 #include "muse_board.h"
 #include "muse_chat.h"
+#include "muse_gesture.h"
 #include "muse_input.h"
 #include "muse_keypad.h"
 #include "muse_link.h"
@@ -42,6 +43,9 @@
 #include "muse_text.h"
 #include "muse_ui.h"
 #include "muse_voice.h"
+#if CONFIG_MUSE_WAKE
+#include "muse_wake.h"
+#endif
 #include "muse_wifi.h"
 #if CONFIG_MUSE_VIDEO
 #include "muse_video.h"
@@ -93,7 +97,7 @@ static int s_text_scale = 466;
 static bool s_tiny;   /* round and under 300 px: see TINY_LIST_W */
 static lv_obj_t *s_tile;
 static lv_obj_t *s_current;
-static lv_obj_t *s_home, *s_wifi, *s_hatch, *s_ble, *s_sound, *s_sleep, *s_battery, *s_power, *s_text;
+static lv_obj_t *s_home, *s_wifi, *s_hatch, *s_ble, *s_sound, *s_wake, *s_sleep, *s_battery, *s_power, *s_text;
 #if CONFIG_MUSE_CJK_FONT
 static lv_obj_t *s_lang;   /* the language page (a build without the CJK font has nothing to switch) */
 #endif
@@ -109,7 +113,7 @@ typedef struct {
 } page_t;
 
 /* Home values. */
-static lv_obj_t *s_home_wifi, *s_home_hatch, *s_home_ble, *s_home_sound, *s_home_sleep, *s_home_battery, *s_about;
+static lv_obj_t *s_home_wifi, *s_home_hatch, *s_home_ble, *s_home_sound, *s_home_wake, *s_home_sleep, *s_home_battery, *s_about;
 #if CONFIG_MUSE_CJK_FONT
 static lv_obj_t *s_home_lang;
 #endif
@@ -165,9 +169,9 @@ LV_FONT_DECLARE(muse_font_cjk_noto_16)
 /* The mode names below are the Sound page's copy of the quick settings
  * tile's QUICK_MODE_NAMES in muse_ui.c: keep the two lists in sync, in
  * enum order, in both languages. */
-static const char *const GADGET_MODE_NAMES_EN[] = { "Voice call", "Text replies", "Meeting" };
+static const char *const GADGET_MODE_NAMES_EN[] = { "Voice talk", "Text replies", "Meeting" };
 #if CONFIG_MUSE_CJK_FONT
-static const char *const GADGET_MODE_NAMES_ZH[] = { "语音通话", "文字回复", "会议录音" };
+static const char *const GADGET_MODE_NAMES_ZH[] = { "语音对讲", "文字回复", "会议录音" };
 #endif
 static const char *gadget_mode_name(int i)
 {
@@ -227,11 +231,11 @@ static const char *hatch_state_display_name(muse_hatch_state_t state)
  * bottom chord at rest (Hugh's photo, 2026-11-18). The page still
  * scrolls for the controls below; the paragraph itself now fits. */
 #define SOUND_MODE_DESC                                                                                                \
-    TR("Voice call: tap the top key to talk, hold for a voice note. "                                                  \
-       "Text replies: hold to talk; replies show as text only. Meeting: records onto the "                             \
-       "device until the top key is pressed again.",                                                                   \
-       "语音通话：轻点顶部键通话，按住发语音条。文字回复：按住说话，只回文字。"                                         \
-       "会议录音：录进设备，再按顶部键停。")
+    TR("Voice talk: hold the top key to talk; replies are spoken aloud. A tap no longer dials "                       \
+       "(tap-to-call is parked). Text replies: hold to talk; replies show as text only. Meeting: "                    \
+       "the face asks first; tap Start (or the top key) to record, tap End meeting, then the top key to finish.",    \
+       "语音对讲：按住顶部键说话，回复出声；轻点不再拨号（通话已搁置）。文字回复：按住说话，只回文字。"              \
+       "会议录音：进会议模式先问你，点开始（或按顶部键）才录；结束先点结束会议、再按顶部键确认。")
 #define SOUND_SPEAKER TR("Speaker", "扬声器")
 #define SOUND_VOLUME TR("Volume", "音量")
 #define SOUND_GAIN TR("Mic gain", "麦克风增益")
@@ -243,6 +247,14 @@ _Static_assert(GADGET_MODE_COUNT == MUSE_GADGET_MODE_COUNT,
                "GADGET_MODE_NAMES names every gadget mode");
 static lv_obj_t *s_mode_checks[GADGET_MODE_COUNT];
 static lv_obj_t *s_lang_checks[MUSE_LANG_COUNT];
+
+/* Modes the user can pick on this page: all three. Only the
+ * tap-to-call gesture inside voice mode is sealed off (Hugh,
+ * 2026-11-22, corrected the same day: the voice mode itself —
+ * hold to talk, spoken replies — stays; just the realtime dial
+ * goes). The seal lives in muse_voice.c's tap branch, not here. */
+static const int kSelectableModes[] = { MUSE_GADGET_MODE_CALL, MUSE_GADGET_MODE_TEXT, MUSE_GADGET_MODE_MEETING };
+#define SELECTABLE_MODE_COUNT (int)(sizeof(kSelectableModes) / sizeof(kSelectableModes[0]))
 
 /* Sleep page. */
 static const int SLEEP_CHOICES[] = { 0, 30, 60, 120, 300, 600 };
@@ -262,6 +274,18 @@ static const char *sleep_display_name(int i)
 #define SLEEP_COUNT (int)(sizeof(SLEEP_CHOICES) / sizeof(SLEEP_CHOICES[0]))
 static lv_obj_t *s_sleep_checks[SLEEP_COUNT], *s_sleep_rows[SLEEP_COUNT];
 static int s_sleep_shown = -1;
+/* Standby controls on the same page (Hugh, 2026-11-23): the feature's
+ * switch and the brightness it dims to, both plain settings. The
+ * "Standby now" button beside them is not a setting: it asks the
+ * input task for a forced standby preview, and sits greyed while
+ * the switch is off. */
+static lv_obj_t *s_standby_sw, *s_standby_br_sl, *s_standby_br_val, *s_standby_now_btn;
+/* The screen's own brightness slider, restored to this page
+ * (Hugh, 2026-11-23): the page is called Screen, so the brightness
+ * it names lives here too — the same single setting the quick
+ * tile's slider drives. (The Sound page's copy was removed
+ * 2026-11-24, Hugh: brightness is not a sound setting.) */
+static lv_obj_t *s_scr_br_sl, *s_scr_br_val;
 
 /* Battery page. */
 static lv_obj_t *s_batt_status, *s_batt_level, *s_batt_drain, *s_batt_full, *s_batt_off, *s_batt_slept, *s_batt_wakes,
@@ -416,6 +440,25 @@ static lv_obj_t *note(lv_obj_t *list, const char *text)
 static void go_back(void);
 static void on_nav(lv_event_t *e);
 
+/* Drag-follow back swipe (Hugh, 2026-11-24): a rightward drag on a
+ * sub-page carries the page with the finger — home waits underneath
+ * — and the release settles it home or back where it was, instead
+ * of the old gesture-only instant swap (no follow, no animation,
+ * "not in hand"). The tracker is fed once a frame from muse_ui's
+ * frame tick, beside the tileview's own swipe feed, and locks its
+ * axis with the same guesser and the same numbers. State shared
+ * with the gesture and back-button paths below: whichever owns the
+ * release, the others stand aside. */
+static void back_drag_set_x(void *var, int32_t v);
+static struct {
+    muse_gesture_t guess;
+    lv_obj_t *page;      /* the sub-page a press is tracked on, NULL when idle */
+    bool engaged;        /* the axis locked horizontal: the page is following */
+    bool animating;      /* a settle animation owns the page's x */
+    int dx;              /* the page's current follow offset */
+} s_back_drag;
+static bool s_settings_visible;   /* the last tick's word: the settings tile is on screen */
+
 /* An iOS-style group header: small, grey, left-aligned, with air above
  * it. Explanatory paragraphs keep using note(). */
 static lv_obj_t *section(lv_obj_t *list, const char *text)
@@ -430,6 +473,11 @@ static lv_obj_t *section(lv_obj_t *list, const char *text)
 static void on_gesture(lv_event_t *e)
 {
     (void)e;
+    /* A drag the follow tracker has hold of settles through it: the
+     * flick that ends such a drag must not also snap back at once. */
+    if (s_back_drag.page && s_back_drag.engaged) {
+        return;
+    }
     /* Dragging a slider right isn't a "back" swipe. */
     lv_obj_t *pressed = lv_indev_get_active_obj();
     if (pressed && lv_obj_check_type(pressed, &lv_slider_class)) {
@@ -452,6 +500,12 @@ static void catch_swipes(lv_obj_t *p)
 static void on_back(lv_event_t *e)
 {
     (void)e;
+    /* A "click" that is really the end of a rightward drag — the
+     * finger landed on the arrow and pulled the page along — is
+     * the drag's business, not a tap. */
+    if (s_back_drag.page && s_back_drag.dx > 8) {
+        return;
+    }
     go_back();
 }
 
@@ -845,6 +899,12 @@ static lv_obj_t *slider(lv_obj_t *list, const char *text, int lo, int hi, int va
     lv_obj_set_style_pad_hor(c, grouped ? 16 : 8, 0);
     lv_obj_set_style_pad_ver(c, 6, 0);
     lv_obj_remove_flag(c, LV_OBJ_FLAG_SCROLLABLE);
+    /* A slider row is a control zone, like the quick tile's slider
+     * cards: a horizontal drag starting on the row (off the slider's
+     * own hit area) must not chain past it into the tileview and
+     * flip the page (Hugh, 2026-11-22). Vertical chaining stays —
+     * the page list's own scroll is a vertical drag's business. */
+    lv_obj_remove_flag(c, LV_OBJ_FLAG_SCROLL_CHAIN_HOR);
     if (grouped) {
         group_row_done(list);
     }
@@ -881,9 +941,11 @@ static lv_obj_t *slider(lv_obj_t *list, const char *text, int lo, int hi, int va
         lv_obj_set_style_bg_color(dot, lv_color_hex(0x636366), 0);
         lv_obj_remove_flag(dot, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     }
-    /* The track is thinner than the old bar; widen the forgiving area
-     * so the touch target keeps its old height. */
-    lv_obj_set_ext_click_area(s, wide_layout() ? 20 : 19);
+    /* The track is thinner than the old bar; widen the forgiving
+     * area so the touch target spans the row from the label to the
+     * tick dots — a wide fingertip's reported point lands where it
+     * lands (Hugh, 2026-11-22). */
+    lv_obj_set_ext_click_area(s, 26);
     lv_obj_add_event_cb(s, cb, LV_EVENT_VALUE_CHANGED, NULL);
     lv_obj_add_event_cb(s, cb, LV_EVENT_RELEASED, NULL);
 
@@ -931,12 +993,13 @@ static lv_obj_t *info_row(lv_obj_t *list, const char *text)
 
 static void drop(lv_obj_t *p)
 {
-    lv_obj_t **const pages[] = { &s_wifi, &s_hatch, &s_ble, &s_sound, &s_sleep, &s_battery, &s_power, &s_text };
+    lv_obj_t **const pages[] = { &s_wifi, &s_hatch, &s_ble, &s_sound, &s_wake, &s_sleep, &s_battery, &s_power, &s_text };
     for (size_t i = 0; i < sizeof(pages) / sizeof(pages[0]); i++) {
         if (*pages[i] == p) {
             *pages[i] = NULL;
         }
     }
+    lv_anim_delete(p, back_drag_set_x);   /* a settle animation must not outlive its page */
     lv_obj_delete_async(p);   /* we may be in one of its own events */
 }
 
@@ -946,7 +1009,16 @@ static void show(lv_obj_t *p)
     if (prev == p) {
         return;
     }
+    /* A page change ends any back-drag on the old page, and the old
+     * page goes back to x = 0: a drag offset must never survive into
+     * its next showing. */
+    s_back_drag.page = NULL;
+    s_back_drag.engaged = false;
+    s_back_drag.animating = false;
+    s_back_drag.dx = 0;
     if (prev) {
+        lv_anim_delete(prev, back_drag_set_x);
+        lv_obj_set_x(prev, 0);
         lv_obj_add_flag(prev, LV_OBJ_FLAG_HIDDEN);
     }
     if (prev == s_sound) {
@@ -972,6 +1044,132 @@ static void go_back(void)
         close_text();
     } else if (s_current != s_home) {
         show(s_home);
+    }
+}
+
+/* ---------- drag-follow back swipe ---------- */
+
+/* The settle, in the tileview's own spirit: its drags follow the
+ * finger and land with LVGL's standard animation, so this one is a
+ * single 180 ms ease-out; a release past a third of the width
+ * completes the trip home, short of that the page springs back. */
+#define BACK_DRAG_SETTLE_MS 180
+#define BACK_DRAG_EXIT_FRAC 3   /* release past width/3 goes back */
+
+static void back_drag_set_x(void *var, int32_t v)
+{
+    lv_obj_set_x((lv_obj_t *)var, (lv_coord_t)v);
+    s_back_drag.dx = (int)v;
+}
+
+static void back_drag_finish(bool exit, lv_obj_t *page)
+{
+    s_back_drag.animating = false;
+    if (exit) {
+        go_back();   /* show() resets the drag state */
+        return;
+    }
+    s_back_drag.page = NULL;
+    s_back_drag.engaged = false;
+    s_back_drag.dx = 0;
+    if (s_current == page && s_home) {
+        lv_obj_add_flag(s_home, LV_OBJ_FLAG_HIDDEN);   /* home goes back under cover */
+    }
+}
+
+static void back_drag_exit_done(lv_anim_t *a)
+{
+    back_drag_finish(true, (lv_obj_t *)a->var);
+}
+
+static void back_drag_cancel_done(lv_anim_t *a)
+{
+    back_drag_finish(false, (lv_obj_t *)a->var);
+}
+
+static void back_drag_settle(bool exit)
+{
+    lv_obj_t *page = s_back_drag.page;
+    if (!page) {
+        return;
+    }
+    int target = exit ? muse_board->width : 0;
+    if (s_back_drag.dx == target) {
+        back_drag_finish(exit, page);
+        return;
+    }
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, page);
+    lv_anim_set_exec_cb(&a, back_drag_set_x);
+    lv_anim_set_values(&a, s_back_drag.dx, target);
+    lv_anim_set_duration(&a, BACK_DRAG_SETTLE_MS);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_set_completed_cb(&a, exit ? back_drag_exit_done : back_drag_cancel_done);
+    s_back_drag.animating = true;
+    lv_anim_start(&a);
+}
+
+void muse_settings_ui_back_drag_tick(void)
+{
+    if (s_back_drag.animating) {
+        return;   /* the settle animation owns the page */
+    }
+    lv_obj_t *page = s_current;
+    /* Sub-pages only: home's swipes belong to the tileview, the
+     * text page's back is close_text's, and an e-paper panel keeps
+     * the gesture-only path (a follow drag would smear). */
+    bool eligible = s_tile && page && page != s_home && page != s_text
+                    && s_settings_visible && !muse_board->epaper;
+    lv_indev_t *indev = lv_indev_active();
+    if (!eligible || !indev) {
+        s_back_drag.page = NULL;
+        s_back_drag.engaged = false;
+        return;
+    }
+    if (lv_indev_get_state(indev) != LV_INDEV_STATE_PRESSED) {
+        if (s_back_drag.page == page && s_back_drag.engaged) {
+            back_drag_settle(s_back_drag.dx > muse_board->width / BACK_DRAG_EXIT_FRAC);
+        } else if (s_back_drag.page == page) {
+            s_back_drag.page = NULL;   /* a press that never locked horizontal */
+        }
+        return;
+    }
+    lv_point_t p;
+    lv_indev_get_point(indev, &p);
+    if (s_back_drag.page != page) {
+        /* A new press on this page. A slider drag is never a back
+         * swipe (the gesture path's rule, kept). */
+        lv_obj_t *pressed = lv_indev_get_active_obj();
+        if (pressed && lv_obj_check_type(pressed, &lv_slider_class)) {
+            return;
+        }
+        muse_gesture_press(&s_back_drag.guess, p.x, p.y);
+        s_back_drag.page = page;
+        s_back_drag.engaged = false;
+        s_back_drag.dx = lv_obj_get_x(page);
+        return;
+    }
+    muse_axis_t axis = muse_gesture_move(&s_back_drag.guess, p.x, p.y);
+    if (axis == MUSE_AXIS_VER) {
+        s_back_drag.page = NULL;   /* the page list's own scroll owns this press */
+        return;
+    }
+    if (axis == MUSE_AXIS_HOR) {
+        if (!s_back_drag.engaged) {
+            s_back_drag.engaged = true;
+            /* Home waits underneath: uncover it, so the drag reveals it. */
+            lv_obj_remove_flag(s_home, LV_OBJ_FLAG_HIDDEN);
+        }
+        int dx = p.x - s_back_drag.guess.x0;
+        if (dx < 0) {
+            dx = 0;
+        }
+        if (dx > muse_board->width) {
+            dx = muse_board->width;
+        }
+        lv_obj_set_x(page, dx);
+        s_back_drag.dx = dx;
     }
 }
 
@@ -1796,7 +1994,8 @@ static void build_sound_page(lv_obj_t *tile)
     s_sound = page(tile, SOUND_TITLE, true, &list);
     section(list, SOUND_MODE_HINT);
     lv_obj_t *mode_group = group(list);
-    for (int i = 0; i < GADGET_MODE_COUNT; i++) {
+    for (int k = 0; k < SELECTABLE_MODE_COUNT; k++) {
+        int i = kSelectableModes[k];
         row(mode_group, NULL, gadget_mode_name(i), &s_mode_checks[i], on_mode_choice,
             (void *)(intptr_t)i);
         lv_obj_set_style_text_color(s_mode_checks[i], lv_color_hex(COLOR_IOS_BLUE), 0);
@@ -1840,10 +2039,11 @@ static void build_sound_page(lv_obj_t *tile)
                       "隔一臂远说话：电平条到绿色（-30 到 -15 dBFS）、别冲到橙色最好。"));
     }
 
-    if (!muse_board->epaper) {
-        s_bright_sl = slider(list, TR("Brightness", "亮度"), 10, 100, muse_settings_brightness(), &s_bright_val, on_bright);
-        set_val(s_bright_val, "%d%%", muse_settings_brightness());
-    }
+    /* No brightness slider here (Hugh, 2026-11-24): brightness
+     * belongs to the Screen page (and the quick tile) — the copy
+     * this page carried since the upstream import is gone. The
+     * screen_only() fallback above keeps its slider: on a board
+     * with neither speaker nor mic this page IS the screen page. */
     if (s_vol_val) set_val(s_vol_val, "%d%%", muse_settings_volume());
     set_val(s_gain_val, "%d dB", muse_settings_mic_gain() / 3 * 3);
 }
@@ -1872,6 +2072,99 @@ static void tick_sound(void)
     uint32_t color = db > -12.0f ? COLOR_WARN : (db > -30.0f ? COLOR_OK : COLOR_ACCENT);
     lv_obj_set_style_bg_color(s_mic_bar, lv_color_hex(color), LV_PART_INDICATOR);
     set_val(s_mic_val, "%d dBFS", (int)db);
+}
+
+/* ---------- Wake ---------- */
+
+/* Seamless wake (Hugh, 2026-11-24 settings; the feature itself
+ * landed in 1123o, 2026-11-25): the switch and what a detection
+ * does — wake at once, or judge first. The wake word is fixed
+ * ("Hi Muse", the one trained model), so there is no word choice
+ * any more; the stored wake_word setting stays in NVS, unused.
+ * Built from the same blocks as every other page: a switch row
+ * and a checkmark choice group. */
+static lv_obj_t *s_wake_sw;
+static lv_obj_t *s_wake_hint;
+static const char *const WAKE_MODE_NAMES_EN[] = { "Wake at once", "Judge first" };
+#if CONFIG_MUSE_CJK_FONT
+static const char *const WAKE_MODE_NAMES_ZH[] = { "直接唤醒", "先判断" };
+#endif
+static const char *wake_mode_display_name(int i)
+{
+#if CONFIG_MUSE_CJK_FONT
+    if (muse_settings_lang() == MUSE_LANG_ZH) {
+        return WAKE_MODE_NAMES_ZH[i];
+    }
+#endif
+    return WAKE_MODE_NAMES_EN[i];
+}
+#define WAKE_MODE_COUNT (int)(sizeof(WAKE_MODE_NAMES_EN) / sizeof(WAKE_MODE_NAMES_EN[0]))
+/* Same guard as the gadget modes: the rows are indexed by the
+ * settings enum and cast straight to it. */
+_Static_assert(WAKE_MODE_COUNT == MUSE_WAKE_MODE_COUNT,
+               "WAKE_MODE_NAMES names every wake mode");
+static lv_obj_t *s_wake_mode_checks[WAKE_MODE_COUNT];
+
+static void tick_wake(void);
+
+static void on_wake_sw(lv_event_t *e)
+{
+    muse_settings_set_wake_on(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+    tick_wake();
+}
+
+static void on_wake_mode_choice(lv_event_t *e)
+{
+    muse_settings_set_wake_mode((int)(intptr_t)lv_event_get_user_data(e));
+    tick_wake();
+}
+
+static void build_wake_page(lv_obj_t *tile)
+{
+    lv_obj_t *list;
+    s_wake = page(tile, TR("WAKE-UP", "无感唤醒"), true, &list);
+    lv_obj_t *sw_group = group(list);
+    s_wake_sw = switch_row(sw_group, TR("Seamless wake", "无感唤醒"), muse_settings_wake_on(), on_wake_sw);
+    lv_obj_t *mode_hdr = section(list, TR("Wake when:", "唤醒方式："));
+    lv_label_set_long_mode(mode_hdr, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_t *mode_group = group(list);
+    for (int i = 0; i < WAKE_MODE_COUNT; i++) {
+        row(mode_group, NULL, wake_mode_display_name(i), &s_wake_mode_checks[i], on_wake_mode_choice,
+            (void *)(intptr_t)i);
+        lv_obj_set_style_text_color(s_wake_mode_checks[i], lv_color_hex(COLOR_IOS_BLUE), 0);
+    }
+    note(list, TR("In Talk mode, say \"Hi Muse\" to wake it. It only listens while plugged in: on the screen saver or awake and idle. A dark screen never wakes. Switching it on starts listening at once when there is memory to spare, or after a restart.",
+                  "语音对讲模式下，喊「嗨 Muse」即可唤醒。仅在插着电源时监听：屏保中或亮屏空闲时有效，熄屏不唤醒。开启时内存够就立即开始监听，不够时重启后开始监听。"));
+    s_wake_hint = note(list, "");
+}
+
+static void tick_wake(void)
+{
+    if (s_wake_sw) {   /* the switch can also move from the serial bench */
+        bool on = muse_settings_wake_on();
+        if (on != lv_obj_has_state(s_wake_sw, LV_STATE_CHECKED)) {
+            lv_obj_set_state(s_wake_sw, LV_STATE_CHECKED, on);
+        }
+    }
+    int mode = muse_settings_wake_mode();
+    for (int i = 0; i < WAKE_MODE_COUNT; i++) {
+        if (s_wake_mode_checks[i]) set_text(s_wake_mode_checks[i], i == mode ? LV_SYMBOL_OK : "");
+    }
+    if (s_wake_hint) {
+        /* The honest state of a mid-run enable (1123o boot
+         * reserve): the switch is on but the detector could not
+         * be built in the fragmented steady state, so it is not
+         * listening — say so, and say what applies it. The boot
+         * window builds it next restart. */
+        const char *hint = "";
+#if CONFIG_MUSE_WAKE
+        if (muse_wake_reserve_state() == 3) {
+            hint = TR("Not listening yet: not enough free memory. Restart the gadget to start listening.",
+                      "还没开始监听：可用内存不足。重启设备后开始监听。");
+        }
+#endif
+        set_text(s_wake_hint, hint);
+    }
 }
 
 /* ---------- Language ---------- */
@@ -1920,12 +2213,50 @@ static void on_sleep_now(lv_event_t *e)
     muse_state_set_asleep(true);
 }
 
+static void on_standby_sw(lv_event_t *e)
+{
+    muse_settings_set_standby_on(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+    tick_sleep();   /* the "Standby now" button greys and ungrey with the switch */
+}
+
+static void on_standby_now(lv_event_t *e)
+{
+    (void)e;
+    if (!muse_settings_standby_on()) {
+        return;   /* greyed as well: off means off, no quiet forcing */
+    }
+    /* A preview, not a setting: the input task forces the standby
+     * decider on at once, skipping the plug and posture gates, and
+     * holds it until the next tap or press. */
+    muse_state_request_standby_now();
+}
+
+static void on_standby_br(lv_event_t *e)
+{
+    int v = lv_slider_get_value(s_standby_br_sl);
+    set_val(s_standby_br_val, "%d%%", v);
+    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
+        muse_settings_set_standby_brightness(v);   /* saved at once; the next standby entry reads it */
+    }
+}
+
+static void on_screen_bright(lv_event_t *e)
+{
+    int v = lv_slider_get_value(s_scr_br_sl);
+    set_val(s_scr_br_val, "%d%%", v);
+    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
+        muse_settings_set_brightness(v);   /* the one brightness setting: the quick tile shares it */
+    } else {
+        muse_ui_preview_brightness(v);
+    }
+}
+
 static void build_sleep_page(lv_obj_t *tile)
 {
     lv_obj_t *list;
-    s_sleep = page(tile, TR("AUTO-SLEEP", "自动休眠"), true, &list);
+    s_sleep = page(tile, TR("SCREEN", "屏幕"), true, &list);
     s_sleep_shown = -1;
-    lv_obj_t *sleep_hdr = section(list, TR("Turn the screen off after Muse has been idle for:", "Muse 空闲多久后关屏："));
+    lv_obj_t *sleep_hdr = section(list, TR("After this long with no activity:", "无操作多久后："));
     lv_label_set_long_mode(sleep_hdr, LV_LABEL_LONG_MODE_WRAP);
     lv_obj_t *g = group(list);
     for (int i = 0; i < SLEEP_COUNT; i++) {
@@ -1933,8 +2264,27 @@ static void build_sleep_page(lv_obj_t *tile)
                               (void *)(intptr_t)i);
         lv_obj_set_style_text_color(s_sleep_checks[i], lv_color_hex(COLOR_IOS_BLUE), 0);
     }
+    if (!muse_board->epaper) {
+        /* The screen's own brightness, in its own group above the
+         * screensaver's: this one is for normal use, the slider
+         * below only while the screensaver shows. */
+        lv_obj_t *disp_group = group(list);
+        s_scr_br_sl = slider(disp_group, TR("Screen brightness", "屏幕亮度"), 10, 100,
+                             muse_settings_brightness(), &s_scr_br_val, on_screen_bright);
+        set_val(s_scr_br_val, "%d%%", muse_settings_brightness());
+    }
+    lv_obj_t *stby_group = group(list);
+    s_standby_sw = switch_row(stby_group, TR("Screensaver", "待机屏保"), muse_settings_standby_on(), on_standby_sw);
+    s_standby_br_sl = slider(stby_group, TR("Screensaver brightness", "屏保亮度"), 10, 100,
+                             muse_settings_standby_brightness(), &s_standby_br_val, on_standby_br);
+    set_val(s_standby_br_val, "%d%%", muse_settings_standby_brightness());
+    s_standby_now_btn = button(stby_group, TR(LV_SYMBOL_EYE_CLOSE "  Screensaver Now", LV_SYMBOL_EYE_CLOSE "  立即屏保"),
+                                COLOR_ACCENT, on_standby_now, NULL);
+    lv_obj_set_state(s_standby_now_btn, LV_STATE_DISABLED, !muse_settings_standby_on());
+    note(list, TR("Screensaver on: when the time is up, a charging gadget standing upright keeps the sleeping face on at the screensaver brightness instead of turning the screen off; otherwise the screen turns off.",
+                  "待机屏保开：到时间时，充电中且立着就不熄屏，显示睡觉脸并降到屏保亮度；否则熄屏。"));
     lv_obj_t *now_group = group(list);
-    button(now_group, TR(LV_SYMBOL_EYE_CLOSE "  Sleep now", LV_SYMBOL_EYE_CLOSE "  立即休眠"), COLOR_ACCENT, on_sleep_now, NULL);
+    button(now_group, TR(LV_SYMBOL_EYE_CLOSE "  Screen off now", LV_SYMBOL_EYE_CLOSE "  立即熄屏"), COLOR_ACCENT, on_sleep_now, NULL);
     note(list, TR("Tap the screen or press either button to wake.", "点屏幕或按任意一个键唤醒。"));
 }
 
@@ -1950,6 +2300,15 @@ static const char *sleep_name(int secs)
 
 static void tick_sleep(void)
 {
+    if (s_standby_sw) {   /* the switch can also move from the serial bench */
+        bool on = muse_settings_standby_on();
+        if (on != lv_obj_has_state(s_standby_sw, LV_STATE_CHECKED)) {
+            lv_obj_set_state(s_standby_sw, LV_STATE_CHECKED, on);
+        }
+        if (s_standby_now_btn) {   /* greyed while the feature is off */
+            lv_obj_set_state(s_standby_now_btn, LV_STATE_DISABLED, !on);
+        }
+    }
     int cur = muse_settings_sleep_s();
     for (int i = 0; i < SLEEP_COUNT; i++) {
         set_text(s_sleep_checks[i], SLEEP_CHOICES[i] == cur ? LV_SYMBOL_OK : "");
@@ -1959,6 +2318,15 @@ static void tick_sleep(void)
         }
     }
     s_sleep_shown = cur;
+    if (s_scr_br_sl && !lv_obj_has_state(s_scr_br_sl, LV_STATE_PRESSED)) {
+        /* Follow the setting: it can change on the quick tile
+         * while this page sits built. */
+        int b = muse_settings_brightness();
+        if (lv_slider_get_value(s_scr_br_sl) != b) {
+            lv_slider_set_value(s_scr_br_sl, b, LV_ANIM_OFF);
+            set_val(s_scr_br_val, "%d%%", b);
+        }
+    }
 }
 
 /* ---------- Battery ---------- */
@@ -1981,15 +2349,15 @@ static void build_battery_page(lv_obj_t *tile)
     s_batt_drain = info_row(g, TR("Used", "已用"));
     s_batt_full = info_row(g, TR("A full charge", "满电续航"));
     s_batt_off = info_row(g, TR("Screen off", "关屏时间"));
-    s_batt_slept = info_row(g, TR("Chip asleep", "芯片休眠"));
+    s_batt_slept = info_row(g, TR("Chip light sleep", "芯片浅睡"));
     s_batt_wakes = info_row(g, TR("Wakes", "唤醒次数"));
     s_batt_busy = info_row(g, TR("CPU busy", "CPU 忙碌"));
     s_batt_awake = note(list, "");
     lv_obj_t *reset_group = group(list);
     button(reset_group, TR(LV_SYMBOL_REFRESH "  Start over", LV_SYMBOL_REFRESH "  重新开始"), COLOR_ACCENT, on_battery_reset, NULL);
     note(list, TR("Measures from unplugging USB until it's plugged back in. The gauge moves in 1% steps, so give it a "
-                  "few hours. Chip asleep is time in light sleep; CPU busy is time a core was running a task.",
-                  "从拔掉 USB 开始测，到再插上为止。电量按 1% 一格走，给它几个小时。芯片休眠是浅睡眠的时间；"
+                  "few hours. Chip light sleep counts time in light sleep; CPU busy is time a core was running a task.",
+                  "从拔掉 USB 开始测，到再插上为止。电量按 1% 一格走，给它几个小时。芯片浅睡是浅睡眠的时间；"
                   "CPU 忙碌是有核在跑任务的时间。"));
 }
 
@@ -2111,6 +2479,7 @@ static const page_t WIFI = { &s_wifi, build_wifi_page };
 static const page_t HATCH = { &s_hatch, build_hatch_page };
 static const page_t BLE = { &s_ble, build_ble_page };
 static const page_t SOUND = { &s_sound, build_sound_page };
+static const page_t WAKE = { &s_wake, build_wake_page };
 #if CONFIG_MUSE_CJK_FONT
 static const page_t LANGUAGE = { &s_lang, build_language_page };
 #endif
@@ -2140,10 +2509,11 @@ static void build_home(lv_obj_t *tile)
     } else {
         row(g, LV_SYMBOL_VOLUME_MAX, SOUND_NAV, &s_home_sound, on_nav, (void *)&SOUND);
     }
+    row(g, LV_SYMBOL_BELL, TR("Wake-up", "无感唤醒"), &s_home_wake, on_nav, (void *)&WAKE);
 #if CONFIG_MUSE_CJK_FONT
     row(g, LV_SYMBOL_KEYBOARD, TR("Language", "语言"), &s_home_lang, on_nav, (void *)&LANGUAGE);
 #endif
-    row(g, LV_SYMBOL_EYE_CLOSE, TR("Sleep", "休眠"), &s_home_sleep, on_nav, (void *)&SLEEP);
+    row(g, LV_SYMBOL_EYE_CLOSE, TR("Screen", "屏幕"), &s_home_sleep, on_nav, (void *)&SLEEP);
     row(g, LV_SYMBOL_BATTERY_FULL, TR("Battery", "电池"), &s_home_battery, on_nav, (void *)&BATTERY);
 #if CONFIG_MUSE_VIDEO
     if (muse_video_supported()) {
@@ -2182,6 +2552,7 @@ static void tick_home(void)
     } else {
         set_text(s_home_sound, TR("Muted", "已静音"));
     }
+    set_text(s_home_wake, muse_settings_wake_on() ? TR("On", "开") : TR("Off", "关"));
     set_text(s_home_sleep, sleep_name(muse_settings_sleep_s()));
 #if CONFIG_MUSE_CJK_FONT
     set_text(s_home_lang, muse_settings_lang() == MUSE_LANG_ZH ? "中文" : "English");
@@ -2228,6 +2599,7 @@ bool muse_settings_ui_bench_open(const char *name)
 #if CONFIG_MUSE_CJK_FONT
         , "language"
 #endif
+        , "wake"
     };
     for (int i = 0; i < (int)(sizeof(NAMES) / sizeof(NAMES[0])); i++) {
         if (!strcmp(name, NAMES[i])) {
@@ -2244,6 +2616,7 @@ static void bench_open_pending(void)
 #if CONFIG_MUSE_CJK_FONT
         , &LANGUAGE
 #endif
+        , &WAKE
     };
     int i = s_bench_open;
     if (i < 0) {
@@ -2266,6 +2639,7 @@ static void bench_open_pending(void)
 void muse_settings_ui_tick(bool visible)
 {
     static bool was_visible;
+    s_settings_visible = visible;   /* the back-drag tracker's gate */
 #if LV_USE_SNAPSHOT
     if (visible) {
         bench_open_pending();
@@ -2289,6 +2663,8 @@ void muse_settings_ui_tick(bool visible)
         tick_ble();
     } else if (s_current == s_sound) {
         tick_sound();
+    } else if (s_current == s_wake) {
+        tick_wake();
 #if CONFIG_MUSE_CJK_FONT
     } else if (s_current == s_lang) {
         tick_language();

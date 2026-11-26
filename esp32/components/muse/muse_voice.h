@@ -66,6 +66,11 @@ void muse_voice_request_chirp(void);
 /* Runs muse_audio_loopback_test() at the current volume (when idle); results go to the log. */
 void muse_voice_request_loopback(void);
 
+/* Runs muse_audio_raw_capture(seconds) when idle: the voice task is
+ * the mic's only reader, so bench captures are serviced here, never
+ * from the console task (Waveshare 1.75C only). */
+void muse_voice_request_raw_capture(int seconds);
+
 /* Bench test: decodes and plays a built-in MP3 reply. */
 void muse_voice_request_mp3test(void);
 

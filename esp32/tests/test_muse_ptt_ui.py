@@ -47,7 +47,7 @@ class StopWatchPTT(unittest.TestCase):
             # source-string assertions: the same control flow as firmware runs.
             for source in MUSE.glob('*.h'):
                 shutil.copyfile(source, stage / source.name)
-            for name in ('muse_voice.c', 'muse_input.c', 'muse_settings.c'):
+            for name in ('muse_voice.c', 'muse_input.c', 'muse_settings.c', 'muse_standby_core.c'):
                 shutil.copyfile(MUSE / name, stage / name)
             # Independent UI/core workers can validate against the agreed header
             # before integration. Normal runs always use this checkout's header.

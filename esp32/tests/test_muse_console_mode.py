@@ -21,8 +21,12 @@ away, then meet.list / meet.dump. It must stay a pure test channel:
 * it switches through the same persisted setter the settings UI uses
   (muse_settings_set_gadget_mode), never a private side path, so the
   voice loop sees exactly the change a finger would make -- entering
-  meeting arms a recording, leaving it stops and saves;
+  meeting lands on the ASK prompt, leaving it mid-recording stops
+  and saves;
 * the three names map one-to-one onto the gadget modes, in enum order;
+* the voice mode's name is "talk", not "call": only the realtime
+  dial is sealed off (Hugh, 2026-11-22), so "call" is refused with
+  a note pointing at "talk" — the mode itself stays selectable;
 * an unknown name changes nothing and reports the valid names;
 * the command is claimed by the console (returns true) before the
   chat fallthrough can see it.
@@ -57,7 +61,7 @@ class ModeCommandTest(unittest.TestCase):
         modes = [m.strip() for m in enum.group(1).split(",")]
         self.assertEqual(modes, ["MUSE_GADGET_MODE_CALL", "MUSE_GADGET_MODE_TEXT",
                                  "MUSE_GADGET_MODE_MEETING"])
-        for mode, name in zip(modes, ["call", "text", "meeting"]):
+        for mode, name in zip(modes, ["talk", "text", "meeting"]):
             self.assertIn(f'[{mode}] = "{name}"', SET_MODE)
 
     def test_switch_goes_through_the_settings_setter(self) -> None:
@@ -65,11 +69,23 @@ class ModeCommandTest(unittest.TestCase):
         # The echo reports the mode the setter actually landed on.
         self.assertIn('printf("@mode %s\\n", names[muse_settings_gadget_mode()]);', SET_MODE)
 
+    def test_call_is_refused_and_changes_nothing(self) -> None:
+        # The refusal sits before the switch loop and returns: the
+        # setter is never reached for "call". Only the dial is
+        # sealed; the note points at the mode's real name, "talk".
+        sealed = SET_MODE.index('\\"call\\" (tap-to-call) is sealed')
+        setter = SET_MODE.index("muse_settings_set_gadget_mode(m);")
+        self.assertLess(sealed, setter)
+        refusal = SET_MODE[:setter]
+        self.assertIn('!strcmp(name, "call")', refusal)
+        self.assertIn('the voice mode is \\"talk\\"', refusal)
+        self.assertIn("return;", refusal[refusal.index("is sealed"):])
+
     def test_unknown_mode_changes_nothing_and_lists_names(self) -> None:
-        err = SET_MODE.index("@mode.error")
+        err = SET_MODE.index("unknown mode")
         setter = SET_MODE.index("muse_settings_set_gadget_mode(m);")
         self.assertGreater(err, setter)  # only reached after no name matched
-        self.assertIn('unknown mode \\"%s\\": call text meeting', SET_MODE)
+        self.assertIn('unknown mode \\"%s\\": talk text meeting', SET_MODE)
 
     def test_poke_precedes_the_switch(self) -> None:
         self.assertLess(SET_MODE.index("muse_state_poke();"),

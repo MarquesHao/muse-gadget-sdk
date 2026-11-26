@@ -61,8 +61,8 @@
  * failure after it, is the embedded boot still (muse_boot_still.h)
  * when this build links one: muse_frames_attach() decodes it before
  * the player task starts and it stays resident in PSRAM all boot.
- * Only a build with no still falls back to the pixel face — the image
- * widget then simply never unhides.
+ * Only a build with no still leaves the widget hidden over the
+ * UI's black backing canvas.
  */
 
 static const char *TAG = "muse_frames";
@@ -210,7 +210,7 @@ EXT_RAM_BSS_ATTR static int s_pre_next;   /* next FR_PRELOAD_PATHS index */
 
 /* Visuals the resolver can ask for. */
 typedef enum {
-    V_NONE = 0,   /* pixel face (widget hidden) */
+    V_NONE = 0,   /* nothing (widget hidden) */
     V_PAUSED,     /* keep whatever is up, decode nothing */
     V_WAKING,
     V_IDLE,
@@ -230,6 +230,7 @@ typedef enum {
     V_SLEEPY,
     V_DIZZY,
     V_REST,
+    V_STANDBY,   /* charging-upright standby: the frames/standby Zzz loop */
     V_HAPPY,
     V_MUSIC,
     V_STILL,     /* the embedded boot still is up (fallback only) */
@@ -256,6 +257,7 @@ static const seq_def_t SEQS[V_COUNT] = {
     [V_WORKING] = { "working", 40, false },
     [V_MAKING] = { "making", 40, false },
     [V_LEVELUP] = { "levelup", 40, true },
+    [V_STANDBY] = { "standby", 40, false },
 };
 
 static const char *const VIS_NAMES[V_COUNT] = {
@@ -264,6 +266,7 @@ static const char *const VIS_NAMES[V_COUNT] = {
     [V_LEVELUP] = "levelup", [V_SPEAKING] = "speaking",
     [V_LISTENING] = "listening", [V_THINKING] = "thinking",
     [V_SLEEPY] = "sleepy",   [V_DIZZY] = "dizzy",     [V_REST] = "rest",
+    [V_STANDBY] = "standby",
     [V_HAPPY] = "happy",     [V_MUSIC] = "music",     [V_STILL] = "still",
     [V_IDLE4] = "idle4",     [V_IDLE5] = "idle5",
     [V_DANCE1] = "dance1",   [V_DANCE2] = "dance2",   [V_DANCE3] = "dance3",
@@ -299,7 +302,7 @@ static uint16_t *s_buf[2];   /* PSRAM frame buffers; s_front is on screen */
 static int s_front;
 static uint8_t *s_file;      /* PSRAM scratch: one asset file, whole */
 static jpeg_dec_handle_t s_jdec;
-static bool s_broken[V_COUNT];   /* asset failed once: pixel face for it */
+static bool s_broken[V_COUNT];   /* asset failed once: fallback face for it */
 
 /* Speculative thinking pre-build (smooth round). While the listening
  * face sits static, the player decodes the thinking still — the
@@ -329,6 +332,22 @@ static volatile bool s_player_done;
 
 /* Decode timing, for the acceptance log line. */
 static uint32_t s_dec_n, s_dec_total_ms, s_dec_max_ms, s_dec_skipped;
+#if defined(CONFIG_MUSE_WAKE_SPIKE) || defined(CONFIG_MUSE_WAKE_SPIKE2)
+/* Spike counters: s_dec_skipped resets every 80 frames, so the spike
+ * keeps its own never-reset pair for the standby visual only. */
+static uint32_t s_spike_sb_swaps;
+static uint32_t s_spike_sb_skips;
+
+void muse_frames_spike_standby_stats(uint32_t *swaps, uint32_t *skipped)
+{
+    if (swaps) {
+        *swaps = s_spike_sb_swaps;
+    }
+    if (skipped) {
+        *skipped = s_spike_sb_skips;
+    }
+}
+#endif
 static const char *s_dec_what = "-";
 
 static void dec_stats_note(uint32_t ms)
@@ -771,7 +790,7 @@ static void show_still(void)
 
 /* The face to fall back on when a visual cannot be shown: the
  * embedded boot still when this build has one (it is already decoded
- * and resident), the pixel face — widget hidden — otherwise. Returns
+ * and resident), the hidden widget over the black backing otherwise. Returns
  * the visual to record as current. */
 static visual_t fallback_face(visual_t cur)
 {
@@ -1140,6 +1159,16 @@ static visual_t resolve_target(void)
     }
     if (muse_state_recording()) {
         return V_REST;
+    }
+    if (muse_state_standby()) {
+        /* Charging-upright standby plays the Zzz sequence Hugh
+         * approved (2026-11-23): frames/standby — the lying-down
+         * sleeping picture with only the Z's drifting up and fading,
+         * 40 frames on the 125 ms grid = the approved 5 s loop. A
+         * recording keeps the plain rest still; the decider never
+         * lets standby and a recording coexist, so the order here is
+         * only belt and braces. */
+        return V_STANDBY;
     }
     float mode_t = 0;
     muse_mode_t mode = muse_state_mode(&mode_t);
@@ -1604,6 +1633,11 @@ static void player_task(void *arg)
                 }
                 s_swap_vis = cur;
                 swap_buffers();
+#if defined(CONFIG_MUSE_WAKE_SPIKE) || defined(CONFIG_MUSE_WAKE_SPIKE2)
+                if (cur == V_STANDBY) {
+                    s_spike_sb_swaps++;
+                }
+#endif
                 seq_idx = seq_next;
                 seq_ready = false;
                 if (seq_idx == 0 && is_idle_variant(cur)
@@ -1619,6 +1653,11 @@ static void player_task(void *arg)
                 if (late >= FR_PERIOD_US) {
                     int skip = (int)(late / FR_PERIOD_US);
                     s_dec_skipped += (uint32_t)skip;
+#if defined(CONFIG_MUSE_WAKE_SPIKE) || defined(CONFIG_MUSE_WAKE_SPIKE2)
+                    if (cur == V_STANDBY) {
+                        s_spike_sb_skips += (uint32_t)skip;
+                    }
+#endif
                     deadline += (int64_t)skip * FR_PERIOD_US;
                     seq_idx += skip;
                     if (seq_idx >= seq_cycle(cur)) {
@@ -1738,9 +1777,9 @@ void muse_frames_attach(lv_obj_t *face)
 
     /* The embedded boot still, when this build links one: decode it
      * now — in the UI task, before the player starts — so the face on
-     * screen from the first refresh is the current one, and the pixel
-     * canvas underneath (blanked by muse_ui.c on minimal-face boards)
-     * never shows through while the library mounts. The decoder is
+     * screen from the first refresh is the current one, and the black
+     * backing canvas underneath never shows through while the library
+     * mounts. The decoder is
      * opened and closed inside this block, so its internal scratch is
      * freed before the voice session makes its first allocations; the
      * decoded frame itself lives in PSRAM and stays resident all boot
@@ -1777,7 +1816,7 @@ void muse_frames_attach(lv_obj_t *face)
             lv_obj_invalidate(s_img);
             ESP_LOGI(TAG, "boot still up: %u bytes of JPEG", (unsigned)still_len);
         } else {
-            ESP_LOGW(TAG, "boot still unusable: library/pixel fallback only");
+            ESP_LOGW(TAG, "boot still unusable: library fallback only");
             heap_caps_free(s_still);
             s_still = NULL;
         }

@@ -627,4 +627,22 @@ menu "ESP32 Device SDK"
             Manufacturing provisions the pairing key in KEY2 before Secure Boot
             locks read protection. No shared software attestation key is used.
 
+    config MUSE_BENCH_BOOT_PRESSURE
+        bool "Bench only: hold internal RAM across the boot-connect window"
+        default n
+        help
+            Bench stress builds only (devices/sdkconfig.muse-benchpressure);
+            never set this in a build that ships. Muse's glue holds one
+            16 KiB block of internal RAM from before Link's boot connect
+            until the session first comes up, standing in for the extra
+            transient pressure that turns the boot-time audio/DMA
+            allocation race from occasional into every-boot (sized from
+            bench measurement: 6 and 12 KiB holds did not reproduce,
+            the wake spike crashed at a ~12 KiB floor). A 10 s failsafe
+            releases the block even if the session never comes up, so
+            the squeeze covers the boot transient without starving the
+            tunnel bring-up the fixed boot waits for. The cold-boot
+            stress bench (bootstress) builds with this on for both its
+            with-fix and without-fix arms.
+
 endmenu

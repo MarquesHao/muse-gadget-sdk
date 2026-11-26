@@ -98,6 +98,10 @@ void muse_state_set_as_if_battery(bool on);
 /* Any user interaction: keeps Muse awake. */
 void muse_state_poke(void);
 float muse_state_idle_secs(void);
+/* How many pokes so far: a cheap interaction epoch. A watcher that
+ * records the count and later sees it move knows the gadget was
+ * touched (the forced standby's exit test). */
+uint32_t muse_state_poke_count(void);
 
 /* Screen sleep (display dark, rendering paused). Waking also pokes. */
 void muse_state_set_asleep(bool asleep);
@@ -116,3 +120,48 @@ float muse_state_happiness(void);
  * the voice task, read by the UI. */
 void muse_state_set_recording(bool on);
 bool muse_state_recording(void);
+
+/* Charging-and-upright standby (Hugh, 2026-11-22): at the idle timeout
+ * the screen stays on with the sleeping face at the standby brightness
+ * instead of going dark, because the gadget is plugged in and standing
+ * upright. Decided by the input task (muse_standby_core), read by the
+ * UI. Never true together with asleep: the two are opposite answers
+ * to the same timeout. */
+void muse_state_set_standby(bool on);
+bool muse_state_standby(void);
+/* The Sleep page's "Standby now" button: ask the input task to
+ * force standby on at once (a preview that skips the plug and
+ * posture gates). One-shot: take returns it once and clears it.
+ * The input task still refuses while the standby setting is off. */
+void muse_state_request_standby_now(void);
+bool muse_state_take_standby_now(void);
+
+/* Meeting-mode entry flow (Hugh's flow, 2026-11-22): entering meeting
+ * mode no longer starts recording on its own. The voice task publishes
+ * which prompt the dialog band should show; the UI (the band's button)
+ * and the bench console post requests back. Starting also accepts the
+ * top key, handled inside the voice task itself.
+ *   NONE      not in meeting mode (or the flow is not up yet)
+ *   ASK       band asks whether to start, button reads "start"
+ *   RECORDING session running, button reads "end meeting"
+ *   CONFIRM   end asked from the screen; only the top key confirms,
+ *             the button now reads "cancel" and a timeout falls back
+ *             to RECORDING */
+enum {
+    MUSE_MEET_UI_NONE = 0,
+    MUSE_MEET_UI_ASK,
+    MUSE_MEET_UI_RECORDING,
+    MUSE_MEET_UI_CONFIRM,
+};
+void muse_state_meeting_set_ui(int state);
+int muse_state_meeting_ui(void);
+
+enum {
+    MUSE_MEET_REQ_NONE = 0,
+    MUSE_MEET_REQ_START,
+    MUSE_MEET_REQ_END_ASK,
+    MUSE_MEET_REQ_END_CANCEL,
+};
+void muse_state_meeting_request(int req);
+/* Takes (and clears) the pending request; MUSE_MEET_REQ_NONE if none. */
+int muse_state_meeting_take_request(void);
