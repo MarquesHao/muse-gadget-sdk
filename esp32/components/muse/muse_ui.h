@@ -33,6 +33,8 @@ bool muse_ui_dark(void);
 
 /* From any task: the face tile is the currently visible tile. */
 bool muse_ui_face_active(void);
+/* The minimal face's dialog box (caption / reply text) is on screen. */
+bool muse_ui_dialog_up(void);
 
 /* The functions below run in the LVGL task (or with the display lock held). */
 
@@ -64,6 +66,20 @@ void muse_ui_request_snapshot(void);
 /* Bench-only, from any task: select the touch tile without pretending a/s
  * are touch-menu navigation. No effect on non-touch boards. */
 void muse_ui_bench_page(bool settings);
+/* Bench-only, from any task: put the quick settings tile up, so the
+ * page a swipe reaches from the face — and its follow-up switch's
+ * shown state, in the page probe's line — is provable hands-free. */
+void muse_ui_bench_quick(void);
+/* Bench-only, from any task: the LVGL task prints the dialog band's
+ * state (band visibility, caption label text),
+ * so conversation-band visibility and caption diagnostics are
+ * provable hands-free. */
+void muse_ui_bench_band(void);
+/* Bench-only, from any task: the LVGL task prints the tileview's
+ * active tile (quick / face / settings) and whether a settings
+ * sub-page is open, so page restore after standby is provable
+ * hands-free. */
+void muse_ui_bench_page_probe(void);
 /* Display-only demo name for privacy-safe screenshots; no provisioning changes. */
 void muse_ui_bench_demo(bool enabled);
 #endif

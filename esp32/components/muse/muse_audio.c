@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_attr.h"
 #include "esp_check.h"
 #include "esp_codec_dev.h"
 #include "esp_heap_caps.h"
@@ -44,14 +45,24 @@ static bool s_open;
 /* Opening, closing and the volume and gain setters, which other tasks call:
  * with a board-switched codec supply, none may reach a codec mid-switch. */
 static SemaphoreHandle_t s_lock;
-static int16_t s_in_stereo[MUSE_AUDIO_CHUNK * CHANNELS];
-static int16_t s_in_mono[MUSE_AUDIO_CHUNK];
-static int16_t s_out_stereo[MUSE_AUDIO_CHUNK * CHANNELS];
+/* The chunk staging lives in PSRAM, not internal RAM: the chat
+ * session spawns an 8 KB-stack task to look the VM up, and with
+ * every staging buffer internal the largest free heap block at
+ * that moment lands within a few hundred bytes of the task's
+ * stack — on the 1.75C it fell short and voice could not connect
+ * (measured 2026-11-15; see muse_voice_call.cpp). These buffers
+ * are filled and emptied by the CPU around codec reads/writes,
+ * never DMA targets. */
+EXT_RAM_BSS_ATTR static int16_t s_in_stereo[MUSE_AUDIO_CHUNK * CHANNELS];
+EXT_RAM_BSS_ATTR static int16_t s_in_mono[MUSE_AUDIO_CHUNK];
+EXT_RAM_BSS_ATTR static int16_t s_out_stereo[MUSE_AUDIO_CHUNK * CHANNELS];
 
 /* One-pole high-pass on the mixed mic signal. */
 static float s_hpf_a;
 static float s_mic_scale = 1.0f;
 static float s_hpf_x1, s_hpf_y1;
+
+
 
 static void lock(void)
 {
@@ -162,9 +173,31 @@ esp_err_t muse_audio_init(int volume, int mic_gain_db)
         /* A board-switched supply goes off again on any failure: nothing will
          * open the codecs, and the setters skip them while closed. */
         codec_power(true);
-        err = muse_board->audio_init(&s_spk, &s_mic);
-        if (err == ESP_OK && !(s_spk && (s_mic || muse_board->mic_read))) {
-            err = ESP_FAIL;
+        /* The board's codec bring-up allocates the I2S DMA in internal
+         * RAM, the scarcest thing at boot (see wait_link_settled in
+         * muse_app.c). If it fails with nothing created — both handles
+         * still NULL, so the BSP left no codec objects behind and a
+         * fresh attempt is clean — the usual cause is a transient
+         * allocation peak elsewhere, so try again shortly. A half-up
+         * bring-up (one handle set) is not retried: re-running it would
+         * stack a second codec object on the one that exists. */
+        for (int attempt = 1;; attempt++) {
+            ESP_LOGI(TAG, "codec init attempt %d: free internal %u, largest %u",
+                     attempt,
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+            err = muse_board->audio_init(&s_spk, &s_mic);
+            /* Retryable only when the bring-up itself failed and left
+             * nothing behind. A success return with handles missing is
+             * a broken board contract, not a memory transient: it keeps
+             * the old fail-at-once behaviour below. */
+            bool retryable = err != ESP_OK && !s_spk && !s_mic;
+            if (err == ESP_OK && !(s_spk && (s_mic || muse_board->mic_read))) {
+                err = ESP_FAIL;
+            }
+            if (err == ESP_OK || !retryable || attempt >= 3) break;
+            ESP_LOGW(TAG, "codec init failed (attempt %d); retrying", attempt);
+            vTaskDelay(pdMS_TO_TICKS(300));
         }
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "codec init failed");
@@ -182,6 +215,7 @@ esp_err_t muse_audio_init(int volume, int mic_gain_db)
     float rc = 1.0f / (2.0f * (float)M_PI * HPF_HZ);
     float dt = 1.0f / MUSE_AUDIO_RATE;
     s_hpf_a = rc / (rc + dt);
+
 
     ESP_LOGI(TAG, "audio ready: %d Hz, %d ch, vol %d, mic gain %d dB", MUSE_AUDIO_RATE, CHANNELS, volume, mic_gain_db);
     return ESP_OK;
@@ -391,6 +425,12 @@ void muse_audio_loopback_test(int volume)
     muse_audio_set_volume(muse_settings_volume());
 }
 
+/* 1123s (2026-11-27): the capture chain is restored to its
+ * original form — channel mix and the shared 80 Hz high-pass,
+ * nothing else. The voice DSP added 2026-11-16/17 (shelf, AGC,
+ * limiter, expander) and the WebRTC NS added 2026-11-20 were
+ * removed at the owner's call so he can A/B recognition
+ * against the unprocessed baseline. */
 esp_err_t muse_audio_read(int16_t *mono, size_t frames)
 {
     while (frames) {
@@ -418,6 +458,120 @@ esp_err_t muse_audio_read(int16_t *mono, size_t frames)
     return ESP_OK;
 }
 
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+/*
+ * Raw dual-channel capture for the mic bench (enhancement round
+ * 2026-11-20): reads the codec straight through read_input — no
+ * channel selection, no high-pass, no DSP, no NS — into a PSRAM
+ * buffer, then dumps the interleaved stereo as base64 between
+ * @micraw markers. This is the evidence source for dual-mic work:
+ * what the two capsules actually hear, before any processing
+ * decision. The mic has exactly one reader — the voice task, whose
+ * idle loop reads continuously — so this runs only from that task,
+ * via muse_voice_request_raw_capture, never from the console task
+ * (review point, 2026-11-20).
+ */
+#include "mbedtls/base64.h"
+
+void muse_audio_raw_capture(int seconds)
+{
+    if (seconds < 1) seconds = 1;
+    if (seconds > 10) seconds = 10;
+    if (!s_open) {
+        printf("@micraw.error codecs closed\n");
+        fflush(stdout);
+        return;
+    }
+    /* One second at a time: record a second into PSRAM, dump it,
+     * then record the next. A whole-take buffer does not fit — in
+     * the voice task's working state only ~150 KB of PSRAM is free —
+     * and the dump is far slower than real time anyway, so the take
+     * has dump-length gaps at the second boundaries. The offline
+     * analysis is per-second Welch statistics (band coherence and
+     * level differences), which gaps between seconds do not bias;
+     * nothing here claims a continuous timeline. */
+    int16_t *buf = heap_caps_malloc(MUSE_AUDIO_RATE * CHANNELS * sizeof(int16_t), MUSE_BIG_CAPS);
+    if (!buf) {
+        printf("@micraw.error no memory\n");
+        fflush(stdout);
+        return;
+    }
+    printf("@micraw.begin {\"seconds\":%d,\"rate\":%d,\"ch\":2,\"order\":\"LR\"}\n",
+           seconds, MUSE_AUDIO_RATE);
+    fflush(stdout);
+    for (int sec = 0; sec < seconds; sec++) {
+        size_t got = 0;
+        while (got < MUSE_AUDIO_RATE) {
+            size_t n = MUSE_AUDIO_RATE - got > MUSE_AUDIO_CHUNK ? MUSE_AUDIO_CHUNK : MUSE_AUDIO_RATE - got;
+            if (read_input(n) != ESP_OK) {
+                printf("@micraw.error read failed\n");
+                fflush(stdout);
+                free(buf);
+                return;
+            }
+            memcpy(buf + got * CHANNELS, s_in_stereo, n * CHANNELS * sizeof(int16_t));
+            got += n;
+        }
+        const uint8_t *raw = (const uint8_t *)buf;
+        size_t bytes = (size_t)MUSE_AUDIO_RATE * CHANNELS * sizeof(int16_t);
+        for (size_t off = 0; off < bytes; off += 384) {
+            size_t n = bytes - off > 384 ? 384 : bytes - off;
+            char b64[516];
+            size_t olen = 0;
+            if (mbedtls_base64_encode((unsigned char *)b64, sizeof(b64), &olen, raw + off, n) != 0) {
+                printf("@micraw.error encode\n");
+                fflush(stdout);
+                free(buf);
+                return;
+            }
+            b64[olen] = '\0';
+            printf("@micraw.data %s\n", b64);
+            fflush(stdout);
+        }
+    }
+    printf("@micraw.end\n");
+    fflush(stdout);
+    free(buf);
+}
+#endif   /* CONFIG_MUSE_BOARD_WAVESHARE_S3_175C */
+
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+/* Playback makeup chain, this board only: a fixed digital gain
+ * through its own tanh soft limiter. The constants live here, NOT
+ * in the mic DSP block: the mic chain keeps its own knee
+ * (MIC_LIMIT_KNEE), and the two retunes must never move each other.
+ *
+ * The gain is +12 dB in two steps: +6 dB from the night round
+ * (2026-11-16, loopback-measured +5 dB) and another +6 dB now, at
+ * Hugh's word ("raise it twofold and try"). The codec volume curve
+ * already runs the ES8311 DAC at its top, so all of this is
+ * digital: what it buys is speech RMS, and what it costs is peak
+ * bend in the limiter. On the shipped TTS sample (offline replica,
+ * dev/pb-sim.py): RMS -13.7 -> -8.7 dBFS (+5.0 of the +6 dB asked;
+ * the limiter eats the rest off the peaks), crest 13.7 -> 8.7 dB,
+ * limiter engagement 0.8% -> 5.2% of samples. The knee moved
+ * 0.79 -> 0.89 with the gain: at x4 the old knee engaged 7.4% of
+ * samples, the higher one engages fewer and leaves short
+ * transients alone, bending only the sustained loud parts.
+ * Sustained loud tones distort audibly either way — that is the
+ * bounded cost of the ask. The settings slider stays the master
+ * gate: this multiplies whatever it lets through, never bypasses
+ * it. Device before/after: the round record's loopback table. */
+#define PB_GAIN 4.0f
+#define PB_LIMIT_KNEE 0.89f
+
+static float pb_limit(float y)
+{
+    const float knee = PB_LIMIT_KNEE * 32768.0f;
+    float a = fabsf(y);
+    if (a <= knee) {
+        return y;
+    }
+    float mag = knee + (32768.0f - knee) * tanhf((a - knee) / (32768.0f - knee));
+    return y < 0.0f ? -mag : mag;
+}
+#endif   /* CONFIG_MUSE_BOARD_WAVESHARE_S3_175C */
+
 esp_err_t muse_audio_write(const int16_t *mono, size_t frames)
 {
     if (muse_board->mic_init) {
@@ -432,8 +586,16 @@ esp_err_t muse_audio_write(const int16_t *mono, size_t frames)
     while (frames) {
         size_t n = frames > MUSE_AUDIO_CHUNK ? MUSE_AUDIO_CHUNK : frames;
         for (size_t i = 0; i < n; i++) {
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+            /* Playback makeup gain, this board only (see the PB
+             * block above muse_audio_write for the numbers). */
+            int16_t v = mute ? 0 : (int16_t)pb_limit((float)mono[i] * PB_GAIN);
+            s_out_stereo[2 * i] = v;
+            s_out_stereo[2 * i + 1] = v;
+#else
             s_out_stereo[2 * i] = mute ? 0 : mono[i];
             s_out_stereo[2 * i + 1] = mute ? 0 : mono[i];
+#endif
         }
         if (esp_codec_dev_write(s_spk, s_out_stereo, n * CHANNELS * sizeof(int16_t)) != ESP_CODEC_DEV_OK) {
             return ESP_FAIL;
@@ -467,7 +629,7 @@ float muse_audio_level(const int16_t *mono, size_t frames)
 void muse_audio_chirp(int rising)
 {
     enum { MS = 90, N = MUSE_AUDIO_RATE * MS / 1000 };
-    static int16_t buf[N];
+    EXT_RAM_BSS_ATTR static int16_t buf[N];   /* PSRAM: see s_in_stereo above */
     float f0 = rising ? 620.0f : 980.0f;
     float f1 = rising ? 1180.0f : 560.0f;
     float phase = 0;

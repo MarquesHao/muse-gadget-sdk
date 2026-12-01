@@ -23,6 +23,9 @@
 #include "muse_input.c"
 #undef s_queue
 #undef TAG
+/* The standby decider muse_input.c consults in check_sleep: the real
+ * core, byte-identical like the other production units above. */
+#include "muse_standby_core.c"
 
 struct test_queue { muse_input_event_t items[64]; int n; } queue;
 static int scenario, frame, starts, ends, allocations, notes, writes, delivered, tail_reads;
@@ -132,13 +135,37 @@ void muse_state_set_caption(const char *fmt,...) {
     va_list ap; va_start(ap,fmt); vsnprintf(caption,sizeof(caption),fmt,ap); va_end(ap);
 }
 void muse_state_set_hint(const char *text) { snprintf(caption,sizeof(caption),"%s",text); }
+const char *muse_lang_message(const char *english) { return english; }
+void muse_state_expire_hint(void) {}
 void muse_state_poke(void) { ++pokes; poked_us=clock_us; }
+uint32_t muse_state_poke_count(void) { return (uint32_t)pokes; }
+/* The "Standby now" preview never fires on this bench: no requests. */
+void muse_state_request_standby_now(void) {}
+bool muse_state_take_standby_now(void) { return false; }
 void muse_state_nudge(void) {}
 void muse_state_make_happy(void) {}
 bool muse_state_asleep(void) { return sleep_state; }
 bool muse_state_on_battery(void) { return false; }
+/* Standby feeds for check_sleep: this bench is never plugged in and
+ * has no IMU, so the decider above can never arm — as on a StopWatch. */
+muse_power_t muse_state_power(void) { muse_power_t p = { -1, 0, false, false }; return p; }
+bool muse_state_recording(void) { return false; }
+static bool standby_state;
+void muse_state_set_standby(bool v) { standby_state = v; }
+bool muse_state_standby(void) { return standby_state; }
+bool muse_imu_upright(void) { return false; }
+bool muse_imu_accel(float *x, float *y, float *z) { (void)x; (void)y; (void)z; return false; }
+bool muse_imu_tilt_deg(float *deg) { (void)deg; return false; }
 void muse_state_wait_awake(uint32_t ms) { vTaskDelay(ms); }
 bool muse_settings_voice_notes(void) { return notes_mode; }
+/* This harness's subject is push-to-talk, not the window: the
+ * follow-up setting reads off, as it did when the window was
+ * compiled out, so no scenario's flow changes. */
+bool muse_settings_followup_on(void) { return false; }
+void muse_hatch_turn_arm_followup(void) {}
+/* No reply here is ever the closing sentence (fixup 3): the
+ * chain this harness drives ends the way it always has. */
+bool muse_hatch_turn_reply_close_token(void) { return false; }
 int muse_settings_volume(void) { return 20; }
 int muse_settings_mic_gain(void) { return 30; }
 int muse_settings_gadget_mode(void) { return MUSE_GADGET_MODE_CALL; }

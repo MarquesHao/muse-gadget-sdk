@@ -188,7 +188,7 @@ static void band_failed(void)
  * CO5300), while QSPI writes it at its own pace (26 ms for a whole 466 px
  * screen, a few ms for a small area). Where the scan and the writer pass each
  * other inside the area, that refresh shows the new picture on one side of
- * the meeting row and the old one on the other: a tear line. They pass each
+ * the new row and the old one on the other: a tear line. They pass each
  * other in rows [y1, y2) if one reaches y1 first and the other reaches y2
  * first. True if a write of those rows starting at t0 and taking w meets any
  * scan around it, the last scan having started at `fall`.

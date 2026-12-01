@@ -31,165 +31,48 @@ menu "Muse"
             bool "Waveshare ESP32-S3-Touch-AMOLED-1.75C"
             depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_WAVESHARE_S3_175
-            bool "Waveshare ESP32-S3-Touch-AMOLED-1.75 (not the 1.75C)"
-            depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_OSTB_ECHOEAR_2ST
-            bool "OSTB EchoEar-2ST (360px round touch LCD, experimental)"
-            depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_RETERMINAL_STICKY
-            bool "Seeed reTerminal Sticky (480x800 touch e-paper, experimental)"
-            depends on IDF_TARGET_ESP32S3
 
         config MUSE_BOARD_WAVESHARE_S3_216
             bool "Waveshare ESP32-S3-Touch-AMOLED-2.16"
             depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_WAVESHARE_S3_206
-            bool "Waveshare ESP32-S3-Touch-AMOLED-2.06"
-            depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_WAVESHARE_S3_185B
-            bool "Waveshare ESP32-S3-Touch-LCD-1.85B"
-            depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_WAVESHARE_S3_185C
-            bool "Waveshare ESP32-S3-Touch-LCD-1.85C"
-            depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_WAVESHARE_S3_143C
-            bool "Waveshare ESP32-S3-Touch-AMOLED-1.43C"
-            depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_WAVESHARE_S3_143
-            bool "Waveshare ESP32-S3-Touch-AMOLED-1.43 (not the 1.43C; no audio)"
-            depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_WAVESHARE_S3_146
-            bool "Waveshare ESP32-S3-Touch-LCD-1.46"
-            depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_LILYGO_S3_AMOLED_175
-            bool "LilyGO T-Display-S3 AMOLED 1.75 (H741-01; no audio)"
-            depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_ESP_MOSAICO
-            bool "Espressif ESP-Mosaico (ESP32-S31)"
-            depends on IDF_TARGET_ESP32S31
 
-        config MUSE_BOARD_DFROBOT_UNIHIKER_K10
-            bool "DFRobot UNIHIKER K10 (240x320 LCD, two buttons, ES7243E)"
-            depends on IDF_TARGET_ESP32S3
 
         config MUSE_BOARD_AIPI
             bool "AIPI Lite (ESP32-S3, two buttons, no touch)"
             depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_ATK_DNESP32S3_BOX
-            bool "ALIENTEK ATK-DNESP32S3-BOX V1.1 (320x240 LCD, ES8311, three keys, no touch)"
-            depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_ATK_DNESP32S3_BOX2
-            bool "ALIENTEK ATK-DNESP32S3-BOX2 (320x240 LCD, ES8389, four keys, battery, no touch)"
-            depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_ESPRESSIF_BOX_3
-            bool "Espressif ESP32-S3-BOX-3 (320x240 touch LCD, speaker and microphones)"
-            depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_WAVESHARE_C6_18
-            bool "Waveshare ESP32-C6-Touch-AMOLED-1.8"
-            depends on IDF_TARGET_ESP32C6
 
-        config MUSE_BOARD_WAVESHARE_S3_18
-            bool "Waveshare ESP32-S3-Touch-AMOLED-1.8"
-            depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_WAVESHARE_C6_206
-            bool "Waveshare ESP32-C6-Touch-AMOLED-2.06"
-            depends on IDF_TARGET_ESP32C6
 
         config MUSE_BOARD_SENSECAP_WATCHER
             bool "Seeed SenseCAP Watcher (ESP32-S3, round touch LCD, wheel)"
             depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_M5STACK_CARDPUTER_ADV
-            bool "M5Stack Cardputer ADV (ESP32-S3, keyboard, no PSRAM)"
-            depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_M5STACK_STICKS3
-            bool "M5Stack StickS3 (ESP32-S3, two buttons, no touch)"
-            depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_CROWPANEL_ADVANCE_43
-            bool "Elecrow CrowPanel Advance 4.3 V1.3 (800x480 touch, speaker and mic)"
-            depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_M5STACK_STICKC_PLUS2
-            bool "M5Stack StickC Plus2 (ESP32, two buttons, no touch)"
-            depends on IDF_TARGET_ESP32
 
-        config MUSE_BOARD_M5STACK_STOPWATCH
-            bool "M5Stack StopWatch (ESP32-S3, round touch AMOLED)"
-            depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_SEEED_XIAO_S3_147
-            bool "Seeed XIAO ESP32-S3 1.47 Touch Display (PDM mic, no speaker)"
-            depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_M5STACK_CORES3
-            bool "M5Stack CoreS3 (ESP32-S3, 320x240 touch LCD, speaker and microphones)"
-            depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_M5STACK_CORE2
-            bool "M5Stack Core2 v1.0 (ESP32, touch LCD, touch-strip talk)"
-            depends on IDF_TARGET_ESP32
-        config MUSE_BOARD_FNK0104B
-            bool "Freenove FNK0104B (ESP32-S3, 240x320 touch LCD, ES8311 speaker and mic)"
-            depends on IDF_TARGET_ESP32S3
-        config MUSE_BOARD_GUITION_JC3248W535
-            bool "Guition JC3248W535 (ESP32-S3, 3.5\" 320x480 touch LCD, speaker)"
-            depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_WAVESHARE_S3_LCD7
-            bool "Waveshare ESP32-S3-Touch-LCD-7 (800x480 touch LCD, no audio)"
-            depends on IDF_TARGET_ESP32S3
-        config MUSE_BOARD_SPOTPEAR_ESP32_AI_128
-            bool "SpotPear ESP32-AI-1.28 v1.0 (GC9A01, MAX98357A, NP0557)"
-            depends on IDF_TARGET_ESP32S3
-        config MUSE_BOARD_WAVESHARE_S3_LCD128
-            bool "Waveshare ESP32-S3-Touch-LCD-1.28 (240x240 round touch LCD, no audio)"
-            depends on IDF_TARGET_ESP32S3
-        config MUSE_BOARD_WAVESHARE_S3_LCD349
-            bool "Waveshare ESP32-S3-Touch-LCD-3.49 V2 (172x640 touch LCD, ES8311 and ES7210)"
-            depends on IDF_TARGET_ESP32S3
-        config MUSE_BOARD_VN_S3_183
-            bool "VN ESP32-S3 board (1.83\" 284x240 NV3023 LCD, ES8311 and ES7210)"
-            depends on IDF_TARGET_ESP32S3
-        config MUSE_BOARD_AI_PASSPORT
-            bool "FoloToy AI Passport (ESP32-C3, three buttons, no touch)"
-            depends on IDF_TARGET_ESP32C3
-        config MUSE_BOARD_WAVESHARE_P4_LCD35
-            bool "Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5 (ESP32-P4 + C6)"
-            depends on IDF_TARGET_ESP32P4
 
-        config MUSE_BOARD_DEOTALAND_ROROLEE
-            bool "Deotaland RoRoLee (ESP32-S3, 240x120 AMOLED, three buttons, no touch)"
-            depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_VIEWE_SMARTRING_PLUS
-            bool "VIEWE SmartRing-Plus (ESP32-S3, 360x360 round)"
-            depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_WAVESHARE_S3_LCD19
-            bool "Waveshare ESP32-S3-Touch-LCD-1.9 (170x320 SH8601, one button)"
-            depends on IDF_TARGET_ESP32S3
 
-        config MUSE_BOARD_WAVESHARE_S3_LCD_35
-            bool "Waveshare ESP32-S3-Touch-LCD-3.5 (ESP32-S3, 480x320 touch LCD, ES8311 speaker and mic)"
-            depends on IDF_TARGET_ESP32S3
     endchoice
 
     config MUSE_ENABLED
@@ -202,79 +85,17 @@ menu "Muse"
     config MUSE_BOARD_ID
         string
         default "waveshare_s3_175c" if MUSE_BOARD_WAVESHARE_S3_175C
-        default "waveshare_s3_175" if MUSE_BOARD_WAVESHARE_S3_175
-        default "ostb_echoear_2st" if MUSE_BOARD_OSTB_ECHOEAR_2ST
-        default "reterminal_sticky" if MUSE_BOARD_RETERMINAL_STICKY
         default "waveshare_s3_216" if MUSE_BOARD_WAVESHARE_S3_216
-        default "waveshare_s3_206" if MUSE_BOARD_WAVESHARE_S3_206
-        default "waveshare_s3_185b" if MUSE_BOARD_WAVESHARE_S3_185B
-        default "waveshare_s3_185c" if MUSE_BOARD_WAVESHARE_S3_185C
-        default "waveshare_s3_143c" if MUSE_BOARD_WAVESHARE_S3_143C
-        default "waveshare_s3_143" if MUSE_BOARD_WAVESHARE_S3_143
-        default "waveshare_s3_146" if MUSE_BOARD_WAVESHARE_S3_146
-        default "lilygo_s3_amoled_175" if MUSE_BOARD_LILYGO_S3_AMOLED_175
-        default "esp_mosaico" if MUSE_BOARD_ESP_MOSAICO
-        default "dfrobot_unihiker_k10" if MUSE_BOARD_DFROBOT_UNIHIKER_K10
         default "aipi" if MUSE_BOARD_AIPI
-        default "atk_dnesp32s3_box" if MUSE_BOARD_ATK_DNESP32S3_BOX
-        default "atk_dnesp32s3_box2" if MUSE_BOARD_ATK_DNESP32S3_BOX2
-        default "espressif_box_3" if MUSE_BOARD_ESPRESSIF_BOX_3
-        default "waveshare_c6_18" if MUSE_BOARD_WAVESHARE_C6_18
-        default "waveshare_s3_18" if MUSE_BOARD_WAVESHARE_S3_18
-        default "waveshare_c6_206" if MUSE_BOARD_WAVESHARE_C6_206
         default "sensecap_watcher" if MUSE_BOARD_SENSECAP_WATCHER
-        default "m5stack_sticks3" if MUSE_BOARD_M5STACK_STICKS3
-        default "crowpanel_advance_43" if MUSE_BOARD_CROWPANEL_ADVANCE_43
-        default "m5stack_stickc_plus2" if MUSE_BOARD_M5STACK_STICKC_PLUS2
-        default "m5stack_cardputer_adv" if MUSE_BOARD_M5STACK_CARDPUTER_ADV
-        default "m5stack_stopwatch" if MUSE_BOARD_M5STACK_STOPWATCH
-        default "seeed_xiao_s3_147" if MUSE_BOARD_SEEED_XIAO_S3_147
-        default "m5stack_cores3" if MUSE_BOARD_M5STACK_CORES3
-        default "m5stack_core2" if MUSE_BOARD_M5STACK_CORE2
-        default "fnk0104b" if MUSE_BOARD_FNK0104B
-        default "guition_jc3248w535" if MUSE_BOARD_GUITION_JC3248W535
-        default "waveshare_s3_lcd7" if MUSE_BOARD_WAVESHARE_S3_LCD7
-        default "waveshare_s3_lcd128" if MUSE_BOARD_WAVESHARE_S3_LCD128
-        default "waveshare_s3_lcd349" if MUSE_BOARD_WAVESHARE_S3_LCD349
-        default "vn_s3_183" if MUSE_BOARD_VN_S3_183
-        default "ai_passport" if MUSE_BOARD_AI_PASSPORT
-        default "waveshare_p4_lcd35" if MUSE_BOARD_WAVESHARE_P4_LCD35
-        default "deotaland_rorolee" if MUSE_BOARD_DEOTALAND_ROROLEE
-        default "viewe_smartring_plus" if MUSE_BOARD_VIEWE_SMARTRING_PLUS
-        default "waveshare_s3_lcd19" if MUSE_BOARD_WAVESHARE_S3_LCD19
-        default "spotpear_esp32_ai_128" if MUSE_BOARD_SPOTPEAR_ESP32_AI_128
-        default "waveshare_s3_lcd_35" if MUSE_BOARD_WAVESHARE_S3_LCD_35
         default "none"
-
-    # E-paper boards draw Muse with FreeInk (components/muse/eink/) instead
-    # of LVGL: FreeInk drives the panel and its refreshes, and draws the face,
-    # Settings and the keyboard. Each one names its FreeInk device profile.
-    config MUSE_UI_FREEINK
-        bool
-        default y if MUSE_BOARD_RETERMINAL_STICKY
-
-    config MUSE_FREEINK_DEVICE
-        string
-        default "STICKY" if MUSE_BOARD_RETERMINAL_STICKY
-        default ""
-
-    config MUSE_STICKY_SD
-        bool "Mount the reTerminal Sticky's microSD card at /sdcard"
-        depends on MUSE_BOARD_RETERMINAL_STICKY
-        default n
-        help
-            Watches the card-detect pin and mounts an inserted card's FAT
-            filesystem at /sdcard (never formatting it), on the panel's SPI
-            bus. Nothing in the firmware reads the card yet, so it's off: a
-            mount costs a task, time on the bus the e-paper shares, and parsing
-            whatever card is inserted. Turn it on for a feature that uses it.
 
     # The Muse tools' serial port: the console UART behind the board's USB
     # bridge, where the chip's own USB Serial/JTAG isn't wired to a connector
     # (the Watcher's USB-C goes to a CH342) or the chip has none.
     config MUSE_CONSOLE_UART
         bool
-        default y if MUSE_BOARD_SENSECAP_WATCHER || MUSE_BOARD_CROWPANEL_ADVANCE_43 || MUSE_BOARD_WAVESHARE_S3_LCD7 || MUSE_BOARD_WAVESHARE_S3_LCD128 || MUSE_BOARD_RETERMINAL_STICKY || MUSE_BOARD_WAVESHARE_P4_LCD35 || !SOC_USB_SERIAL_JTAG_SUPPORTED
+        default y if MUSE_BOARD_SENSECAP_WATCHER || !SOC_USB_SERIAL_JTAG_SUPPORTED
 
     # A board overlay can raise this for a quiet speaker.
     config MUSE_DEFAULT_VOLUME
@@ -297,6 +118,66 @@ menu "Muse"
             Optional camera support is not required and unsupported matrix
             features are explicitly skipped. Never enable in a release profile.
 
+    config MUSE_WAKE
+        bool "Seamless wake: \"Hi Muse\" wake word (microWakeWord)"
+        depends on MUSE_BOARD_WAVESHARE_S3_175C
+        default n
+        help
+            The shipped seamless-wake feature (1123o): the
+            self-trained microWakeWord "Hi Muse" model (62,304 B
+            streaming TFLite, embedded in the app) runs through
+            TFLite Micro and the vendored TFLM microfrontend on the
+            live microphone, gated on the wake switch, external
+            power and an idle-or-standby screen. A detection starts
+            a voice turn directly, or — in judge mode — records one
+            sentence and lets Muse decide whether it was meant for
+            the gadget before anything is said back. Pulls in
+            espressif/esp-tflite-micro (see idf_component.yml, the
+            dependency is rule-gated on the shared shadow symbol
+            below). Enabled by the gadget-v1 overlay.
+
+    config MUSE_WAKE_SPIKE
+        bool "Wake-word spike: MultiNet English feasibility (bench only)"
+        depends on MUSE_BOARD_WAVESHARE_S3_175C
+        depends on !MUSE_WAKE
+        default n
+        help
+            BENCH ONLY, never enable in a release profile: a spike
+            that loads ESP-SR MultiNet English ("muse" / "hey muse")
+            behind a power-and-idle gate, fed with PCM streamed over
+            the console, to measure its memory cost, hit rate and
+            false-trigger rate on this board. Needs the bench
+            partition table with a "model" partition
+            (partitions_muse_gadget_spike.csv, selected by
+            devices/sdkconfig.muse-wakespike).
+
+    config MUSE_WAKE_SPIKE2
+        bool "Wake-word spike 2: microWakeWord tiny model (bench only)"
+        depends on MUSE_BOARD_WAVESHARE_S3_175C
+        default n
+        help
+            BENCH ONLY, never enable in a release profile: a spike
+            that runs the self-trained microWakeWord "hey muse"
+            model (62,304 B streaming TFLite) through TFLite Micro
+            and the vendored TFLM microfrontend, behind the same
+            power-and-idle gate as the MultiNet spike, fed with PCM
+            streamed over the console, to measure its memory cost
+            next to the frame library and to check the on-device
+            pipeline against the offline eval_c verdicts. Pulls in
+            espressif/esp-tflite-micro (see idf_component.yml, the
+            dependency is rule-gated on this config). Uses the
+            stock partition table; the model is embedded in the app.
+
+    # Always defined, like MUSE_BOARD_ID / MUSE_VIDEO_MDNS, so the
+    # idf_component.yml rule for esp-tflite-micro can key off it:
+    # the component manager's pre-Kconfig pass cannot evaluate the
+    # board-dependent bool above (a rule on it collapses the whole
+    # dependency solve).
+    config MUSE_WAKE_SPIKE2_DEP
+        string
+        default "y" if MUSE_WAKE_SPIKE2 || MUSE_WAKE
+        default "n"
+
     config MUSE_WATCHER_CAMERA
         bool "SenseCAP Watcher camera capture and live preview"
         depends on MUSE_BOARD_SENSECAP_WATCHER && SPIRAM
@@ -307,56 +188,41 @@ menu "Muse"
             memory and preview decoding shares CPU time with voice and Link.
             Leave disabled to build without camera support.
 
-    config MUSE_P4_CSI_CAMERA
-        bool "ESP32-P4 MIPI-CSI camera capture"
-        depends on MUSE_BOARD_WAVESHARE_P4_LCD35 && SPIRAM
-        default n
-        help
-            Enable the camera.capture Home Link command on an OV5647 module
-            on the board's MIPI-CSI connector: esp_video runs the sensor
-            through the ISP and the P4's JPEG encoder compresses one frame
-            per capture. devices/sdkconfig.muse-waveshare-p4-lcd35-camera
-            turns it on with the sensor's settings.
 
     config MUSE_CJK_FONT
         bool "Show Chinese, Japanese and Korean in captions"
         depends on MUSE_ENABLED
         default n
         help
-            Captions fall back to GNU Unifont's 16x16 bitmaps for CJK
-            punctuation, kana, the CJK Unified Ideographs, fullwidth forms,
-            Hangul jamo and Hangul syllables that the ASCII caption font
-            lacks. Small screens, whose captions are two lines of 8 px
-            text, show a reply with CJK in it one 16 px line at a time.
-            Takes about 1.2 MB of flash and no RAM. Without it those
-            characters show as boxes.
+            Captions fall back to the bundled CJK font (Noto Sans SC:
+            anti-aliased Noto Sans SC Medium at 16 px, in a 16 px cell)
+            for CJK punctuation, kana, ideographs and fullwidth forms
+            that the ASCII caption font lacks. It covers the 6763 hanzi
+            of GB2312 rather than every CJK Unified Ideograph, and no
+            Hangul: rarer characters and Korean show as boxes. Takes
+            about 910 KB of flash. Small screens, whose captions are
+            two lines of 8 px text, show a reply with CJK in it one
+            16 px line at a time. Without it those characters show as
+            boxes. (The Unifont bitmap font this used to alternate with
+            was removed with the other unused upstream assets.)
 
-    config MUSE_CJK_FONT_NOTO
-        bool "Draw CJK captions with Noto Sans SC instead of Unifont"
+    config MUSE_GADGET_ZH
+        bool "Chinese screen text with a run-time language switch (project)"
         depends on MUSE_CJK_FONT
         default n
         help
-            Anti-aliased Noto Sans SC Medium at 16 px in place of Unifont's
-            1-bit bitmaps, in the same 16 px cell. Covers the 6763 hanzi of
-            GB2312 rather than every CJK Unified Ideograph, and no Hangul:
-            rarer characters and Korean show as boxes. Takes about 910 KB of
-            flash, against about 1.2 MB.
+            Project option (the muse-gadget V1 builds): Chinese
+            translations for the state names and captions (muse_lang_zh.c)
+            and for the touch settings pages, chosen at run time by the
+            Language setting (Settings > Sound) instead of at build time.
+            The default language becomes Chinese; English stays one tap
+            away. Text with no translation, or drawn in a font without
+            hanzi (the button menu), stays English.
 
-    config MUSE_LATIN_FONT
-        bool "Show Vietnamese and other accented letters in captions"
-        depends on MUSE_ENABLED && !MUSE_UI_FREEINK
-        default n
-        help
-            Without it, captions show accented Latin letters as their plain
-            ones. With it, a caption with any in it (Latin-1, Latin
-            Extended-A, the horned O and U, and Vietnamese's U+1EA0-1EF9)
-            shows in GNU Unifont's 8x16 bitmaps, the whole caption in that
-            one font. Small screens show such a caption one 16 px line at a
-            time. Takes about 10 KB of flash and no RAM.
 
     choice MUSE_UI_LANGUAGE
         prompt "Language of the screen's own text"
-        depends on MUSE_ENABLED && !MUSE_UI_FREEINK
+        depends on MUSE_ENABLED
         default MUSE_UI_LANG_EN
         help
             The state label ("READY") and the captions the firmware shows
@@ -369,48 +235,9 @@ menu "Muse"
         config MUSE_UI_LANG_EN
             bool "English"
 
-        config MUSE_UI_LANG_VI
-            bool "Vietnamese"
-            select MUSE_LATIN_FONT
     endchoice
 
-    choice MUSE_JC3248W535_MIC
-        prompt "JC3248W535: added microphone"
-        depends on MUSE_BOARD_GUITION_JC3248W535
-        # A configuration from before this choice existed set only the GPIO.
-        default MUSE_JC3248W535_MIC_I2S if MUSE_JC3248W535_MIC_GPIO >= 0
-        default MUSE_JC3248W535_MIC_NONE
-        help
-            The board has a speaker amp but no microphone. Pick the one
-            you've added; with none, push-to-talk records silence.
 
-        config MUSE_JC3248W535_MIC_NONE
-            bool "None"
-
-        config MUSE_JC3248W535_MIC_PDM
-            bool "PDM MEMS mic on the 4-pin extension connector"
-            help
-                A PDM mic such as an MP34DT01 or MP34DT05 module on the 4-pin
-                extension connector: CLK to GPIO17, DATA to GPIO18, SEL to
-                GND, power to its 3.3 V and GND. The speaker moves to I2S1,
-                since only I2S0 converts PDM.
-
-        config MUSE_JC3248W535_MIC_I2S
-            bool "I2S MEMS mic on the speaker's clocks"
-            help
-                An I2S mic such as an INMP441 wired to the speaker's clocks
-                (SCK to GPIO42, WS to GPIO2), L/R to GND, power to 3.3 V, and
-                its SD line to a free GPIO, set in
-                MUSE_JC3248W535_MIC_GPIO.
-    endchoice
-
-    config MUSE_JC3248W535_MIC_GPIO
-        int "JC3248W535: GPIO for the I2S mic's data (SD) line"
-        depends on MUSE_BOARD_GUITION_JC3248W535
-        range -1 48
-        default -1
-        help
-            Used only with the I2S mic option; -1 leaves it unconnected.
 
     config MUSE_STATIC_BUFFERS_IN_PSRAM
         bool "Keep the avatar's and audio's static buffers in PSRAM"
@@ -442,8 +269,8 @@ menu "Muse"
             restarts; touch boards have no such control and keep Medium.
             Lines wrap to the screen's width in pixels, so every page fits
             at any size. A page with Chinese, Japanese or Korean in it
-            (MUSE_CJK_FONT) or accented letters (MUSE_LATIN_FONT) shows in
-            that font, as on the band, whatever the Text size.
+            (MUSE_CJK_FONT) shows in that font, as on the band, whatever
+            the Text size.
 
     config MUSE_HATCH
         bool "Muse's own voice session"
@@ -477,7 +304,7 @@ menu "Muse"
     config MUSE_VOICE_NOTE_TOGGLE
         bool "Press once to record a voice note, press again to send"
         depends on MUSE_ENABLED && !MUSE_REALTIME_VOICE
-        depends on !MUSE_BOARD_SENSECAP_WATCHER && !MUSE_UI_FREEINK
+        depends on !MUSE_BOARD_SENSECAP_WATCHER
         default n
         help
             A talk-button press starts recording and the next press sends
@@ -488,7 +315,170 @@ menu "Muse"
             the other buttons don't open the menu or sleep the screen.
             Replies remain text unless a separate TTS integration is
             provided. Not available on the SenseCAP Watcher, whose wheel
-            click sleeps, or on e-paper (FreeInk) boards.
+            click sleeps.
+
+    config MUSE_STT_API
+        bool "Transcribe voice turns with an external API"
+        depends on MUSE_HATCH
+        default n
+        help
+            A voice turn normally goes to Muse as a voice note and
+            Muse transcribes it. With this on, the gadget instead
+            holds the recording, wraps it in a WAV and posts it to the
+            transcription endpoint below (any OpenAI-compatible
+            speech-to-text API, hosted or your own), then sends the
+            returned text as the turn's message. Any failure — no
+            network, a non-200 answer, an empty transcript, a timeout
+            of about 15 seconds — falls back to sending the voice
+            note, so a wrong endpoint costs latency, never the turn.
+            Wake judge probes always stay on the voice note: a probe's
+            meaning rides in the note's message field. The console's
+            >stt=platform and >stt=api override this at runtime for
+            one boot; >stt shows the current selection.
+
+if MUSE_STT_API
+
+    config MUSE_STT_API_URL
+        string "Transcription endpoint URL"
+        default ""
+        help
+            The full URL of the transcription endpoint, e.g.
+            "https://api.openai.com/v1/audio/transcriptions" for a
+            hosted API or "http://192.168.1.10:8000/v1/audio/transcriptions"
+            for one on your own network. The gadget posts the WAV as
+            multipart/form-data (fields: file, model, language) and
+            reads a JSON {"text": ...} answer.
+
+    config MUSE_STT_API_KEY
+        string "Transcription API key (may be empty)"
+        default ""
+        help
+            Sent as "Authorization: Bearer <key>". Leave empty for an
+            endpoint that needs no key, such as your own server. Like
+            the SDK token, this lives in the build's sdkconfig: never
+            commit one.
+
+    config MUSE_STT_API_MODEL
+        string "Transcription model name"
+        default "whisper-1"
+        help
+            The model field of the request. Hosted APIs name their
+            models ("whisper-1", "whisper-large-v3", ...); a local
+            server usually accepts its own loaded model's name.
+
+    config MUSE_STT_API_LANGUAGE
+        string "Transcription language (ISO 639-1)"
+        default "zh"
+        help
+            The language field of the request: the language you speak
+            to the gadget, so the endpoint does not have to guess it.
+            Leave empty to omit the field and let the endpoint detect
+            the language.
+
+endif
+
+    config MUSE_TTS_API
+        bool "Speak replies with an external TTS API"
+        depends on MUSE_HATCH
+        default n
+        help
+            A reply is normally spoken by Muse's own TTS stream,
+            fetched from the VM by message id. With this on, the
+            gadget instead posts the reply's text to the synthesis
+            endpoint below (Alibaba Cloud Model Studio's CosyVoice
+            over its DashScope HTTP API), downloads the MP3 the
+            answer names and plays it through the same decoder and
+            caption pacing. Any failure with nothing downloaded — no
+            network, a non-200 answer, an unusable response, an empty
+            file, a timeout of about 15 seconds — falls back to the
+            VM's stream for that message, and a download that dies
+            part-way plays what arrived, so a wrong endpoint costs
+            latency, never the reply's voice. The console's
+            >tts=platform and >tts=api override this at runtime for
+            one boot; >tts shows the current selection.
+
+if MUSE_TTS_API
+
+    config MUSE_TTS_API_URL
+        string "Synthesis endpoint URL"
+        default ""
+        help
+            The full URL of the synthesis endpoint. CosyVoice is
+            served per workspace, e.g.
+            "https://<WorkspaceId>.cn-beijing.maas.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer"
+            — the generic dashscope.aliyuncs.com host does not carry
+            model access for workspace accounts. Leave empty to keep
+            the VM's speech even with the feature on.
+
+    config MUSE_TTS_API_KEY
+        string "Synthesis API key (may be empty)"
+        default ""
+        help
+            Sent as "Authorization: Bearer <key>" on the synthesis
+            request (the audio download itself is unauthenticated).
+            Like the SDK token, this lives in the build's sdkconfig:
+            never commit one.
+
+    config MUSE_TTS_API_MODEL
+        string "Synthesis model name"
+        default "cosyvoice-v3-flash"
+        help
+            The model field of the request. The cosyvoice-v3.5
+            models take cloned or designed voices only; the system
+            voices below belong to cosyvoice-v3-flash (and v3-plus /
+            v2).
+
+    config MUSE_TTS_API_VOICE
+        string "Synthesis voice id"
+        default "longanyang"
+        help
+            The voice field of the request: one of the model's
+            system voices, such as "longanyang" (the documentation's
+            default), "longanhuan_v3" or "longxiaochun_v3" on
+            cosyvoice-v3-flash, or a cloned voice's id.
+
+    config MUSE_TTS_API_RATE
+        int "Synthesis speech rate (percent)"
+        default 120
+        range 50 200
+        help
+            The rate field of the request, in percent: 100 is the
+            voice's natural pace, 120 is 1.2 times faster, 50 half
+            pace. CosyVoice accepts 50 to 200. The pitch stays at
+            the service's default.
+
+endif
+
+    config MUSE_FOLLOWUP_WINDOW
+        bool "Follow-up window on at the factory (runtime-switchable)"
+        depends on MUSE_HATCH
+        default n
+        help
+            The factory seed for the continuous-conversation
+            setting (1123y). The follow-up window itself is
+            always built in with MUSE_HATCH: after a voice
+            turn's reply has played, the gadget opens the
+            microphone for a few seconds — speak again, no
+            press needed, and the sentence goes as the next
+            turn, and so on while the conversation keeps
+            going. Whether it opens is the owner's runtime
+            setting (Settings, or the console's set.follow):
+            on is that conversation, off is one press, one
+            sentence. This symbol only seeds the setting's
+            first-boot value, before anything is stored: the
+            formal build leaves it off, the bench build's
+            fragment turns it on. A stored value always rules
+            over the seed.
+
+    config MUSE_FOLLOWUP_WINDOW_S
+        int "Follow-up window length (seconds)"
+        range 3 30
+        default 10
+        help
+            How long the window waits for the next sentence to
+            begin. Once speech has started it is not cut off by
+            the window: the sentence ends on quiet as usual, up
+            to the normal recording limit.
 
 if MUSE_REALTIME_VOICE
 
@@ -547,7 +537,7 @@ endif
 
     config MUSE_VIDEO
         bool "Video streaming from a phone to the display"
-        depends on MUSE_ENABLED && SPIRAM && (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32S31) && !MUSE_UI_FREEINK
+        depends on MUSE_ENABLED && SPIRAM && (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32S31)
         default n
         help
             A phone (Muse Gadgets Test, android/musegadgetstest) streams its camera, or

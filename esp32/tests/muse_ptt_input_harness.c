@@ -16,6 +16,9 @@
 #include <assert.h>
 #include <stdarg.h>
 #include "muse_input.c"
+/* The standby decider muse_input.c consults in check_sleep: the real
+ * core, byte-identical like the production unit above. */
+#include "muse_standby_core.c"
 
 struct test_queue { muse_input_event_t items[32]; int n; } queue;
 static bool asleep, call, notes_mode, ble, menu, pairing, queue_full, speaker = true;
@@ -32,7 +35,21 @@ void muse_settings_set_speaker_on(bool v) { speaker=v; ++speaker_toggles; }
 void muse_state_set_asleep(bool v) { asleep=v; slept+=v; }
 bool muse_state_asleep(void) { return asleep; }
 bool muse_state_on_battery(void) { return false; }
+/* Standby feeds for check_sleep: this bench is never plugged in and
+ * has no IMU, so the decider above can never arm — sleep as always. */
+muse_power_t muse_state_power(void) { muse_power_t p = { -1, 0, false, false }; return p; }
+bool muse_state_recording(void) { return false; }
+static bool standby_state;
+void muse_state_set_standby(bool v) { standby_state = v; }
+bool muse_state_standby(void) { return standby_state; }
+bool muse_imu_upright(void) { return false; }
+bool muse_imu_accel(float *x, float *y, float *z) { (void)x; (void)y; (void)z; return false; }
+bool muse_imu_tilt_deg(float *deg) { (void)deg; return false; }
 void muse_state_poke(void) {}
+uint32_t muse_state_poke_count(void) { return 0; }
+/* The "Standby now" preview never fires on this bench: no requests. */
+void muse_state_request_standby_now(void) {}
+bool muse_state_take_standby_now(void) { return false; }
 void muse_state_set_level(float v) { (void)v; }
 void muse_state_set_progress(float v) { (void)v; }
 void muse_state_set_mode(muse_mode_t v) { mode=v; }
@@ -62,6 +79,10 @@ const char *esp_err_to_name(esp_err_t e) { (void)e; return "failed"; }
 bool muse_settings_ble_on(void) { return ble; }
 void muse_settings_set_ble_on(bool v) { ble=v; ++toggled; }
 int muse_settings_sleep_s(void) { return 120; }
+bool muse_settings_standby_on(void) { return true; }
+int muse_settings_standby_brightness(void) { return 50; }
+void muse_settings_set_standby_on(bool v) { (void)v; }
+void muse_settings_set_standby_brightness(int v) { (void)v; }
 void muse_ble_status(muse_ble_status_t *p) { memset(p,0,sizeof(*p)); }
 muse_link_state_t muse_link_state(void) { return MUSE_LINK_ONLINE; }
 bool muse_link_talk_press(void) { return pairing; }

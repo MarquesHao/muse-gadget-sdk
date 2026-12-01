@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #include "esp_err.h"
+#include "sdkconfig.h"
 
 /*
  * The board's mic and speaker codecs share one duplex I2S bus, so both run at
@@ -48,6 +49,15 @@ void muse_audio_loopback_test(int volume);
 
 /* Blocking read of `frames` mono samples (mic pair mixed down). */
 esp_err_t muse_audio_read(int16_t *mono, size_t frames);
+
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+/* Blocking raw stereo capture, base64-dumped between @micraw markers.
+ * Bench diagnostic only; it bypasses the read path and never alters
+ * the stream the gadget sends. (The mic NS / expander controls that
+ * used to sit here were removed in 1123s with the rest of the
+ * 2026-11-16..20 capture processing.) */
+void muse_audio_raw_capture(int seconds);
+#endif
 
 /* Blocking write of `frames` mono samples to the speaker. */
 esp_err_t muse_audio_write(const int16_t *mono, size_t frames);

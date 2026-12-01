@@ -16,7 +16,8 @@
 
 /*
  * Waveshare ESP32-S3-Touch-AMOLED-1.75C: round 466 px CO5300 AMOLED with
- * CST9217 touch, ES8311 speaker + ES7210 dual mic, AXP2101 PMU. The top
+ * CST9217 touch, ES8311 speaker + ES7210 dual mic, AXP2101 PMU, QMI8658
+ * IMU. The top
  * button (PWR) is wired to the PMU and, through an inverter, to GPIO3; the
  * bottom one is BOOT (GPIO0).
  *
@@ -37,6 +38,7 @@
 #include "freertos/task.h"
 
 #include "muse_board.h"
+#include "muse_imu.h"
 #include "muse_lcd_bands.h"
 #include "muse_mem.h"
 #include "muse_pmu.h"
@@ -62,6 +64,13 @@ static muse_gpio_button_t s_pwr;
 static esp_err_t init(void)
 {
     ESP_RETURN_ON_ERROR(bsp_i2c_init(), TAG, "i2c init");
+    /* The QMI8658 IMU (the schematic's, and Waveshare's
+     * 04_Immersive_block example's): posture for the charging-upright
+     * standby. Not fatal if it doesn't answer — standby just never
+     * engages, and the gadget sleeps as it always did. */
+    if (muse_imu_init(bsp_i2c_get_handle()) != ESP_OK) {
+        ESP_LOGW(TAG, "IMU unavailable: upright standby disabled");
+    }
     ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_boot, GPIO_NUM_0), TAG, "boot button");
 #if CONFIG_MUSE_BOARD_WAVESHARE_S3_175
     /* Only the PMU sees PWR: latch its edges for poll_buttons(). */
@@ -279,6 +288,9 @@ static const muse_board_t s_board = {
     /* Side buttons: PWR (talk) above BOOT (sleep/off), on the right. */
     .talk_hint = { LV_ALIGN_CENTER, 153, -129 },    /* 40 degrees above/below 3 o'clock */
     .aux_hint = { LV_ALIGN_CENTER, 153, 129 },
+    /* Only the 1.75C (the owner's board) takes the minimal face; the
+     * plain 1.75 sharing this file keeps the full chrome. */
+    .minimal_face = true,
 #endif
     .frame_ms = 40,
     .init = init,
@@ -290,7 +302,14 @@ static const muse_board_t s_board = {
     .display_pause = display_pause,
     .draw_frame = muse_lcd_bands_frame,
     .audio_init = audio_init,
-    .mic_slot = -1,
+    /* Left mic only, not the -1 mix. The gadget loopback (night round,
+     * 2026-11-16) measured the 0.5*(L+R) mix 8-9 dB down at 4 kHz and
+     * ~19 dB down at 5 kHz against BOTH single capsules: the two mics
+     * sit ~4 cm apart, so direct sound lands half a period apart in
+     * that band and cancels in the mix — right where consonant clarity
+     * lives. The left capsule was also the hotter of the two across
+     * 200 Hz-2 kHz in the same sweep. */
+    .mic_slot = 0,
     .set_mic_gain = set_mic_gain,
     .poll_buttons = poll_buttons,
 #if !CONFIG_MUSE_BOARD_WAVESHARE_S3_175

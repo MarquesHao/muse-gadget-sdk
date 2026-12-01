@@ -1,0 +1,22 @@
+# Muse gadget (32 MB) — WAKE SPIKE bench variant.
+#
+# The stock partitions_muse_gadget.csv with the two app-era slots
+# rebalanced for the spike: ota_1 is relabelled as the ESP-SR
+# "model" partition (subtype 0x42 is what esp_srmodel_init looks
+# up), and 512 KB moves from it to ota_0 — with MultiNet linked the
+# app is 0x401000 and overflows a 4 MB slot by 4 KB, while the
+# packed models need only 2.7 MB of theirs. The bench flashes
+# srmodels.bin at 0x4A0000 and the app at 0x20000. nvs, otadata,
+# prod_* and storage keep the stock offsets, so pairing, settings
+# and the frame library survive the spike untouched; restoring the
+# stock partition table + the formal app returns the device to
+# the release layout exactly.
+# Name,     Type, SubType, Offset,   Size,     Flags
+nvs,        data, nvs,     0x11000,  0xC000,
+otadata,    data, ota,     0x1D000,  0x2000,
+phy_init,   data, phy,     0x1F000,  0x1000,
+ota_0,      app,  ota_0,   0x20000,  0x480000,
+model,      data, 0x42,    0x4A0000, 0x380000,
+prod_data,  data, 0x40,    0x820000, 0x1000,
+prod_bak,   data, 0x41,    0x821000, 0x1000,
+storage,    data, fat,     0x830000, 0x17D0000,

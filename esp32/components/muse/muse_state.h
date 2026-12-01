@@ -70,6 +70,10 @@ bool muse_state_caption(char *out, size_t out_len, uint32_t *version);
 void muse_state_set_hint(const char *text);
 /* Whether the caption is a hint that hasn't expired yet. */
 bool muse_state_hint_pending(void);
+/* Dismiss a pending hint now instead of at its expiry — the context it
+ * belonged to is gone (a gadget-mode switch above all). Plain captions
+ * are not hints and are left exactly as they are. */
+void muse_state_expire_hint(void);
 
 /* How much reply text the screen shows at once, set by the UI: lines of up to
  * `cols` characters. The replies are wrapped and paged to fit. A screen that
@@ -94,6 +98,10 @@ void muse_state_set_as_if_battery(bool on);
 /* Any user interaction: keeps Muse awake. */
 void muse_state_poke(void);
 float muse_state_idle_secs(void);
+/* How many pokes so far: a cheap interaction epoch. A watcher that
+ * records the count and later sees it move knows the gadget was
+ * touched (the forced standby's exit test). */
+uint32_t muse_state_poke_count(void);
 
 /* Screen sleep (display dark, rendering paused). Waking also pokes. */
 void muse_state_set_asleep(bool asleep);
@@ -107,8 +115,24 @@ void muse_state_nudge(void);
 void muse_state_make_happy(void);
 float muse_state_happiness(void);
 
-/* Meeting mode is recording to local storage (project V1.1): the UI shows
- * the resting pose with a recording marker while this is set. Written by
- * the voice task, read by the UI. */
+/* A voice note is recording: the UI shows the resting pose with a
+ * recording marker while this is set. Written by the voice task,
+ * read by the UI. */
 void muse_state_set_recording(bool on);
 bool muse_state_recording(void);
+
+/* Charging-and-upright standby (Hugh, 2026-11-22): at the idle timeout
+ * the screen stays on with the sleeping face at the standby brightness
+ * instead of going dark, because the gadget is plugged in and standing
+ * upright. Decided by the input task (muse_standby_core), read by the
+ * UI. Never true together with asleep: the two are opposite answers
+ * to the same timeout. */
+void muse_state_set_standby(bool on);
+bool muse_state_standby(void);
+/* The Sleep page's "Standby now" button: ask the input task to
+ * force standby on at once (a preview that skips the plug and
+ * posture gates). One-shot: take returns it once and clears it.
+ * The input task still refuses while the standby setting is off. */
+void muse_state_request_standby_now(void);
+bool muse_state_take_standby_now(void);
+

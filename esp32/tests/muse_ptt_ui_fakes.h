@@ -27,6 +27,7 @@ typedef int esp_err_t;
 #define ESP_FAIL -1
 #define ESP_ERR_NO_MEM 0x101
 #define ESP_ERR_INVALID_SIZE 0x104
+#define ESP_ERR_NOT_FOUND 0x105
 #define ESP_ERR_NVS_NO_FREE_PAGES 0x110d
 #define ESP_ERR_NVS_NEW_VERSION_FOUND 0x1110
 #define ESP_ERROR_CHECK(x) do { if ((x) != ESP_OK) abort(); } while (0)
@@ -34,6 +35,7 @@ typedef int esp_err_t;
 #define ESP_LOGW(...) ((void)0)
 #define ESP_LOGE(...) ((void)0)
 #define IRAM_ATTR
+#define EXT_RAM_BSS_ATTR   /* host stub: section placement is a no-op here (muse_voice/muse_audio use it since the PSRAM move) */
 #define MALLOC_CAP_SPIRAM 1
 #define MALLOC_CAP_8BIT 2
 #define MALLOC_CAP_INTERNAL 4
@@ -72,6 +74,7 @@ typedef int lv_align_t;
 typedef struct lv_obj lv_obj_t;
 typedef struct lv_display lv_display_t;
 typedef struct lv_indev lv_indev_t;
+typedef struct _lv_font_t lv_font_t;
 
 typedef int nvs_handle_t;
 typedef int nvs_open_mode_t;

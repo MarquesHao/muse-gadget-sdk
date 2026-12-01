@@ -413,71 +413,18 @@ board first (it needs `pyserial`). A healthy boot logs
 `link.main: Muse Gadget starting`. For a board with the full UI, `$(tools/muse/ports.py BOARD)`
 gives the port, with BOARD as in `tools/muse/board.sh`.
 
-## Update my avatar
+## The character's face
 
-When someone asks to put their own avatar on their board (or to update or
-change it), run this from `esp32/` with the sandbox off (it uses the serial
-port) and let it finish. It takes several minutes, mostly waiting for Muse:
-
-```sh
-python3 tools/muse/avatar.py                    # draw their avatar
-python3 tools/muse/avatar.py --edit "CHANGE"    # change the one they have
-python3 tools/muse/avatar.py --restore previous # swap back to the previous avatar
-python3 tools/muse/avatar.py --restore default  # use the bundled default avatar
-python3 tools/muse/avatar.py --status           # host selection, checked builds and flash history
-```
-
-It checks the board, asks their Muse for the renderer through the board,
-checks it on the host and builds the firmware with it in a copy of the tree,
-and only then saves it to `components/muse/avatar/muse_pixel.c` (gitignored)
-and flashes. It doesn't rebuild their own `build-muse-*/`: flashing that with
-`tools/muse/board.sh` before a `board.sh build` puts the previous avatar back.
-`--restore` rechecks the selected source and builds it before changing the
-selection. A previous default is remembered too. With `--no-flash`, only the
-host selection changes; the checked build is retained and the device stays as
-it was. `--status` needs no board and reports this computer's selection and
-this tool's flash history; it cannot identify what the attached board runs.
-Progress and errors go to stderr. Relay the line that starts with `Muse drew:`
-and the GIF paths. On failure, pass the message on. The exit status says what
-kind of failure it was:
-
-- **2**: no board, or it can't do this (or another `avatar.py` is still
-  running: let it finish). If it says the board doesn't answer,
-  rerun with `--board s3` or `--board aipi` (from the board's name, or ask) to
-  flash firmware that can. On the C6 boards or Watcher, follow the manual steps in
-  `tools/muse/AVATAR_RECIPE.md`.
-- **3**: the board isn't on Wi-Fi, or it isn't paired in the Muse app and has
-  no device token, so their Muse isn't connected. Tell them, and point them to
-  the Muse app or `tools/muse/ble_setup.html`.
-- **1**: Muse's file still fails after two fix rounds, or the build or flash
-  failed. A file that fails a check or the build isn't saved: their avatar is
-  as it was. If only the flash failed, the new avatar is saved (the one before
-  is `muse_pixel.c.prev`) and its checked build stays in
-  `components/muse/avatar/firmware-BOARD/`; the error says how to flash it.
-
-Don't commit anything in `components/muse/avatar/`. To see what the board
-says, run `python3 tools/muse/chat.py --status`. To ask their Muse something,
-run `python3 tools/muse/chat.py "question"`.
-
-The default avatar is in `avatar/`: its renderer (`muse_pixel.c`) and
-its animation (`jollybot.gif`, and `happy_anim.c/.h` made from it by
-`tools/gen_happy_anim.py`).
-
-Third-party code keeps its upstream license and header: `minimp3.h` (CC0),
-`main/pixel_font.c` (BSD-2-Clause, Adafruit),
-`components/muse/boards/ostb_echoear_display_init.h` (MIT, 78/xiaozhi-esp32),
-`components/muse/boards/viewe_smartring_display_init.h` (Apache-2.0, VIEWE),
-`components/muse/boards/waveshare_s3_185b_init.h` (Apache-2.0, Waveshare),
-`main/epd_ssd1677.c` (MIT, Seeed-reTerminal-E10xx-Firmware),
-`components/tinyh264/src` (Apache-2.0, the Android Open Source Project) and
-`components/libvpx_vp8/src` (BSD-3-Clause and `PATENTS`, the WebM Project).
-Each third-party file is listed under License in `README.md` and the root
-`README.md`; add a new one to both.
-Don't restyle them or replace their headers with the Apache one; `components/minimp3/README.md` says how to
-update minimp3.
-
-The Apache License doesn't cover the Jollybot avatar in `avatar/`. Its files
-carry only a Meta copyright line; don't add the Apache header to them.
+There is no procedural pixel avatar anymore (removed 2026-11-23 at the
+owner's call: the pixel style goes entirely). On boards with the full UI
+the character is the frame library (`components/muse/muse_frames.c`):
+JPEG sequences and stills from the action library on the storage
+partition, with the embedded boot still (`components/muse/avatar/
+muse_boot_still.c`, see `tools/gen_boot_still.py`) as the fallback
+before the library mounts and wherever an asset is unavailable. The
+UI's canvas under it is a plain black backing that carries the layout
+and the face tap target. To change the character, change the action
+library's assets, not a renderer.
 
 ## First boot and pairing
 

@@ -29,7 +29,10 @@
  *   3. Each finished message is shown at reading pace (see start_tts to
  *      speak it with a TTS API of your own; Muse doesn't speak gadget replies).
  * A turn has no explicit end event; like Sidekick, it settles once every
- * message is done and nothing has arrived for a few seconds.
+ * message is done and nothing has arrived for a few seconds. Speech waits
+ * for that settle and then speaks only the turn's last message: a sender
+ * that posts working notes before its answer would otherwise have each
+ * one read aloud. The earlier messages are shown, never spoken.
  *
  * Everything network-side runs on one task. The voice task talks to it through
  * a command queue, a stream buffer of mic audio, an event queue (captions) and
@@ -73,10 +76,21 @@ extern "C" {
 #include "minimp3.h"
 #include "muse_account_api.h"
 #include "muse_link.h"
+#include "muse_stt.h"
+#include "muse_tts.h"
 #include "muse_settings.h"
 #include "muse_wifi.h"
 }
+
+/* muse_frames.c quiets the frame player while resolve_vm() borrows
+ * the heap (see muse_frames.h). Weak: builds without the frame face
+ * (e-ink UI, Voice PE) don't link muse_frames.c — there the hold is
+ * simply absent and the lookup runs as it always did. Declared here
+ * rather than via muse_frames.h, which pulls in lvgl.h. */
+extern "C" __attribute__((weak)) bool muse_frames_hold(bool on);
 #include "muse_chat_priv.h"
+#include "muse_follow_core.h"
+#include "muse_wake_core.h"
 #include "sdkconfig.h"
 #if CONFIG_MUSE_REALTIME_VOICE
 #include "muse_voice_call_priv.h"
@@ -128,6 +142,8 @@ static_assert(MP3_BUF > MP3_POLL_ROOM + MP3_HOLD, "reads would stall with the MP
 #define SPEECH_CHARS_PER_S 14              /* until the speech's length is known */
 #define TEXT_CHARS_PER_S 16                /* speaker off: reading pace, a little over speech */
 #define TEXT_HOLD_S 2                      /* speaker off: how long a message's last lines stay up */
+#define TTS_FIRST_BYTE_US (3 * 1000000LL)  /* a speech fetch with nothing in 3 s is given up on */
+#define TTS_STALL_US (5 * 1000000LL)       /* one gone quiet mid-stream for 5 s is given up on */
 
 #define PING_US (20 * 1000000LL)
 #define DEAD_US (60 * 1000000LL)           /* nothing from the server, pongs included */
@@ -138,6 +154,7 @@ static_assert(MP3_BUF > MP3_POLL_ROOM + MP3_HOLD, "reads would stall with the MP
 #define REPLY_TIMEOUT_US (60 * 1000000LL)  /* chat posted -> first assistant message */
 #define TURN_CAP_US (180 * 1000000LL)
 #define SETTLE_US (3 * 1000000LL)          /* quiet period that ends a turn */
+#define HOLD_CAP_US (60 * 1000000LL)       /* a held reply is spoken anyway after this, settle or not */
 #define BUSY_HOLD_US (20 * 1000000LL)      /* how long a busy agent keeps it open */
 #define TEXT_REPLY_TIMEOUT_US (5 * 60 * 1000000LL)   /* typed turns: agents can work a while */
 #define TEXT_TURN_CAP_US (15 * 60 * 1000000LL)
@@ -175,6 +192,18 @@ struct ev_t {
 static QueueHandle_t s_cmds, s_events;
 static StreamBufferHandle_t s_in, s_out;
 static std::atomic<uint32_t> s_gen{0};
+
+/* The judge-probe arm (muse_hatch_turn_arm_judge): written by the
+ * voice task just before it posts CMD_BEGIN, consumed by the next
+ * voice turn_start. The flag's atomic exchange orders the string
+ * copy before the session task reads it. */
+static std::atomic<bool> s_arm_judge{false};
+static char s_arm_note_msg[512];
+/* The follow-up arm (muse_hatch_turn_arm_followup, 1123y): the
+ * same one-shot pattern as the judge arm — written by the voice
+ * task just before the window take's begin, consumed by the
+ * next voice turn_start, cleared by turn_cancel. */
+static std::atomic<bool> s_arm_followup{false};
 static std::atomic<bool> s_resting{false};
 
 /* ---- Connection ---- */
@@ -201,7 +230,7 @@ static int64_t s_auto_backoff_us = AUTO_RETRY_MIN_US;
 
 /* ---- Streams on the connection ---- */
 
-enum kind_t : uint8_t { K_NONE, K_SUB, K_DICT, K_CHAT, K_TTS, K_CALL, K_END_CALL };
+enum kind_t : uint8_t { K_NONE, K_SUB, K_DICT, K_CHAT, K_TTS, K_CALL, K_END_CALL, K_PROBE };
 
 struct stream_t {
     int64_t id;
@@ -221,7 +250,7 @@ static stream_t s_streams[MAX_STREAMS];
 
 enum phase_t : uint8_t { P_IDLE, P_LISTEN, P_WAIT_FINAL, P_WAIT_REPLY };
 
-enum tts_t : uint8_t { TTS_NONE, TTS_QUEUED, TTS_ACTIVE, TTS_FINISHED };
+enum tts_t : uint8_t { TTS_NONE, TTS_HELD, TTS_QUEUED, TTS_ACTIVE, TTS_FINISHED };
 
 struct msg_t {
     char id[80];
@@ -247,6 +276,15 @@ struct turn_t {
     uint32_t review;         /* this turn's identity for reply review (typed turns all have gen 0) */
 #endif
     bool text;               /* typed at the console: the reply goes there, unspoken */
+    bool judge;              /* a seamless-wake judge probe: the note carries note_msg,
+                              * and a sentinel reply is discarded at the settle */
+    bool followup;           /* a follow-up-window take (1123y): an empty or
+                              * closing transcript ends it unsent (EV_CLOSED)
+                              * instead of becoming a turn */
+    char note_msg[512];      /* the explanation for the note's "message" field */
+    bool note_msg_on;        /* send note_msg with the note: a judge probe's
+                              * instruction, or an STT fallback's warning that
+                              * the platform transcript is unreliable (1123v) */
     bool end_requested, end_sent, chat_posted, acked;
     int64_t dict_id, chat_id;
     int64_t start_us, end_sent_us, chat_us, last_event_us, last_content_us;
@@ -256,6 +294,10 @@ struct turn_t {
     size_t chunk_len;
     uint8_t *note;           /* NOTE_PART_BYTES of 16 kHz PCM waiting for base64 */
     size_t note_len;
+    bool api_turn;           /* this turn transcribes via the external STT API */
+    uint8_t *hold;           /* STT: the WAV (header room + hold_cap of PCM) */
+    size_t hold_len;         /* PCM bytes staged in hold, header excluded */
+    size_t hold_cap;         /* PCM bytes the allocated hold can take (<= NOTE_MAX_BYTES) */
     size_t pcm_bytes;        /* the note so far */
     size_t body_sent;
     char *texts;             /* MAX_MSGS * TEXT_MAX: each message's text */
@@ -277,8 +319,22 @@ struct turn_t {
     resampler_t down;
     int kbps;
     int down_rate;
+    int64_t tts_id;          /* the speech fetch stream's id, 0 when none is open */
+    int64_t tts_open_us;     /* when the current fetch opened */
+    int64_t tts_first_us;    /* when its first byte arrived, 0 until then */
+    int64_t tts_last_us;     /* when its latest byte arrived (the stall watch) */
+    size_t tts_bytes;        /* bytes the current fetch has brought */
+    int tts_frames;          /* MP3 frames decoded for the message being fetched */
+    int tts_try;             /* 0: the /api/voice path, 1: the older /voice path */
+    int tts_status;          /* HTTP status of the current fetch, 0 until known */
     bool detached;           /* the reply is slow: a notice is said, the turn ends, the reply starts another */
     bool incoming;           /* plays a reply to a request that outlived its turn */
+    int64_t held_since_us;   /* when the turn's first finished message was held for the settle, 0 while none is */
+    bool reply_spoke;        /* a message has been chosen for speech this turn (fixup 3) */
+    bool reply_close;        /* what the turn speaks is exactly the closing sentence, whole (fixup 3):
+                              * the voice task reads it after the reply, through
+                              * muse_hatch_turn_reply_close_token(). turn_finish leaves it
+                              * standing for that read; turn_start's reset clears it. */
 };
 
 /*
@@ -371,7 +427,8 @@ static void emit(muse_hatch_ev_t type, const char *text)
         strlcpy(ev.text, text, sizeof(ev.text));
     }
     /* Captions are lossy; the end of a turn, and whether the note got there, must get through. */
-    TickType_t wait = (type == MUSE_HATCH_EV_DONE || type == MUSE_HATCH_EV_ERROR || type == MUSE_HATCH_EV_SENT)
+    TickType_t wait = (type == MUSE_HATCH_EV_DONE || type == MUSE_HATCH_EV_ERROR || type == MUSE_HATCH_EV_SENT ||
+                       type == MUSE_HATCH_EV_CLOSED)
                           ? pdMS_TO_TICKS(200)
                           : 0;
     xQueueSend(s_events, &ev, wait);
@@ -825,8 +882,41 @@ static void forget_vm(void)
     s_vm_direct = false;
 }
 
-/* Fills s_vm from the account API (or the token itself). */
+static bool resolve_vm_lookup(char *err, size_t err_cap);
+
 static bool resolve_vm(char *err, size_t err_cap)
+{
+    if (s_vm.vm_token) {
+        return true;
+    }
+    /* The lookup runs HTTPS on the Link side's worker (a PSRAM
+     * stack since the fix for the failures this replaces: per-lookup
+     * tasks with an 8 KB internal-RAM stack could not even be
+     * created awake, which surfaced as "Can't reach Muse's
+     * server"). The handshake still allocates in internal RAM —
+     * TLS control blocks and the crypto engine's DMA buffers — and
+     * the frame player's decode churn is what squeezes that heap.
+     * Quiet the player — it drops its JPEG decoder and stops
+     * decoding — for the lookup's few seconds; it resumes whatever
+     * the outcome. The heap lines bracket the lookup so a failure
+     * shows the block sizes it faced. */
+    ESP_LOGI(TAG, "resolve: free %u, largest %u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    bool held = muse_frames_hold && muse_frames_hold(true);
+    bool ok = resolve_vm_lookup(err, err_cap);
+    if (muse_frames_hold) {
+        muse_frames_hold(false);
+    }
+    ESP_LOGI(TAG, "resolve %s (frames held: %s): free %u, largest %u",
+             ok ? "ok" : "failed", held ? "yes" : "no",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    return ok;
+}
+
+/* Fills s_vm from the account API (or the token itself). */
+static bool resolve_vm_lookup(char *err, size_t err_cap)
 {
     if (s_vm.vm_token) {
         return true;
@@ -891,7 +981,13 @@ static bool connect_once(char *err, size_t err_cap, int *http_status)
     cfg.timeout_ms = 15000;
     int64_t t0 = now_us();
     if (esp_tls_conn_new_sync(s_host, strlen(s_host), NOISE_PORT, &cfg, c.tls) != 1) {
-        snprintf(err, err_cap, "Can't reach %s", s_host);
+        /* strlcpy/strlcat, not snprintf("%s"): at -Os the compiler
+         * proves the hostname can truncate into the smallest
+         * caller's buffer and -Werror=format-truncation fires. The
+         * bounded copies say the same thing and truncate just as
+         * safely. */
+        strlcpy(err, "Can't reach ", err_cap);
+        strlcat(err, s_host, err_cap);
         return false;
     }
     int status = ws_upgrade(c.tls, s_vm.vm_id, s_vm.vm_token);
@@ -1021,8 +1117,21 @@ static void turn_reset_streams(void)
     }
 }
 
+/* The STT hold's single release point: finish_hold calls it the
+ * moment the recording has no reader left, turn_finish as the
+ * backstop for turns that never get that far. */
+static void hold_release(void)
+{
+    if (s_turn.hold) {
+        heap_caps_free(s_turn.hold);
+        s_turn.hold = nullptr;
+        s_turn.hold_cap = 0;
+    }
+}
+
 static void turn_finish(void)
 {
+    hold_release();
     turn_reset_streams();
     s_turn.phase = P_IDLE;
     s_turn.dict_id = s_turn.chat_id = 0;
@@ -1052,6 +1161,23 @@ static void turn_done(bool complete)
     turn_finish();
 }
 
+#if CONFIG_LV_USE_SNAPSHOT
+/* Bench only (1123y fixup 3; armed by the console's
+ * bench.reply=): a synthetic reply text the next turn's first
+ * spoken message is judged by, in place of its own. The arm
+ * is consumed by the begin it precedes, like the judge and
+ * follow-up arms in turn_start below: armed -> live for that
+ * one turn — text snapshotted with the flag, so a re-arm
+ * during the turn cannot change what the turn is judged
+ * by — and a turn that never speaks takes it with it; it
+ * can never leak into a later turn's judgment. Formal
+ * builds compile all of this away. */
+static char s_bench_reply_text[160];
+static char s_bench_reply_live_text[160];
+static bool s_bench_reply_armed;
+static bool s_bench_reply_live;
+#endif
+
 /* Ends any turn in progress and starts a fresh one. False if Hatch can't be reached. */
 static bool turn_start(uint32_t gen, bool text)
 {
@@ -1062,18 +1188,52 @@ static bool turn_start(uint32_t gen, bool text)
             turn_finish();
         }
     }
-    uint8_t *chunk = s_turn.chunk, *mp3 = s_turn.mp3, *note = s_turn.note;
+    uint8_t *chunk = s_turn.chunk, *mp3 = s_turn.mp3, *note = s_turn.note, *hold = s_turn.hold;
     char *texts = s_turn.texts;
     s_turn = turn_t{};
     s_turn.chunk = chunk;
     s_turn.mp3 = mp3;
     s_turn.note = note;
+    s_turn.hold = hold;
     s_turn.texts = texts;
     s_turn.gen = gen;
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
     s_turn.review = muse_review_turn();
 #endif
     s_turn.text = text;
+    if (!text && s_arm_judge.exchange(false)) {
+        /* The voice task arms immediately before the begin it
+         * posts itself (go_live is record_wake's first step), and
+         * every begin/incoming post originates from that same
+         * task, so no other turn can start in between and take
+         * the arm. The one real rival — a held note waiting to
+         * replay — is excluded by the voice task degrading judge
+         * to direct while any held note exists. Were a future
+         * second poster added, this pairing would need a token. */
+        s_turn.judge = true;
+        strlcpy(s_turn.note_msg, s_arm_note_msg, sizeof(s_turn.note_msg));
+        s_turn.note_msg_on = true;
+    }
+    if (!text && s_arm_followup.exchange(false)) {
+        /* Armed by the voice task immediately before the window
+         * take's begin, on the same one-task argument as the
+         * judge arm above: no other turn can start in between
+         * and take it. A take that never went live leaves the
+         * arm for turn_cancel to clear, as the judge arm does. */
+        s_turn.followup = true;
+    }
+#if CONFIG_LV_USE_SNAPSHOT
+    /* The bench reply arm, consumed by this begin like the
+     * arms above (see the statics by turn_done): the text is
+     * snapshotted with the flag, so a re-arm during this
+     * turn arms the NEXT turn and cannot change this one's
+     * judgment (Codex confirmation round). */
+    s_bench_reply_live = s_bench_reply_armed;
+    if (s_bench_reply_live) {
+        strlcpy(s_bench_reply_live_text, s_bench_reply_text, sizeof(s_bench_reply_live_text));
+    }
+    s_bench_reply_armed = false;
+#endif
     s_turn.tts_msg = -1;
     memset(s_marks, 0, sizeof(s_marks));
     s_reply_shown[0] = '\0';
@@ -1092,6 +1252,46 @@ static void turn_begin(uint32_t gen)
         return;
     }
     if (VOICE_NOTE) {
+        if (muse_stt_api_selected() && s_turn.judge) {
+            /* A probe's meaning rides in the note's message field, so
+             * it stays on the platform path even when the API is on. */
+            ESP_LOGI(TAG, "stt api: judge probe stays on the platform voice note");
+        }
+        if (muse_stt_api_for_turn(s_turn.judge)) {
+            /* The held recording's buffer is allocated per turn, not
+             * at init: 640 KB of PSRAM held for the whole uptime
+             * starved the session's own connect handshake (1123t's
+             * first bench: connect died OOM from boot, while 1123s
+             * on the same bench connected at once). The session is
+             * already connected here; turn_finish frees the buffer. */
+            if (!s_turn.hold) {
+                /* Take the largest hold the running system can spare,
+                 * stepping down from the full note length: alongside
+                 * the frame library the steady-state PSRAM remainder
+                 * is a few hundred KB, so the full 640 KB only exists
+                 * at boot (where holding it resident starved the
+                 * connect handshake — see above). A shorter hold just
+                 * ends the API turn earlier, like NOTE_MAX does. */
+                static const size_t caps[] = { NOTE_MAX_BYTES, 480000, 320000, 160000 };
+                for (size_t cap : caps) {
+                    s_turn.hold = static_cast<uint8_t *>(psram_alloc(MUSE_STT_WAV_HEADER + cap));
+                    if (s_turn.hold) {
+                        s_turn.hold_cap = cap;
+                        ESP_LOGI(TAG, "stt api: hold buffer %u KB (up to %.0fs per turn)",
+                                 (unsigned)(cap / 1000), (double)cap / (MIC_RATE * 2));
+                        break;
+                    }
+                }
+            }
+            if (s_turn.hold) {
+                /* Nothing is opened yet: the recording is held whole
+                 * and transcribed at the release (record_hold). */
+                s_turn.api_turn = true;
+                s_turn.phase = P_LISTEN;
+                return;
+            }
+            ESP_LOGW(TAG, "stt api: no memory to hold the recording; using the voice note");
+        }
         if (!open_note()) {
             disconnect("chat open failed");
             turn_fail("CAN'T REACH MUSE");
@@ -1180,6 +1380,48 @@ static bool send_note_part(bool last)
     return send_body(s_turn.chat_id, s_turn.chunk, n, last);
 }
 
+/* JSON string escaping for the one field a judge probe fills:
+ * quotes, backslashes and control characters. Everything else —
+ * the probe text's UTF-8 included — passes through byte for byte.
+ * Writes at most cap-1 characters plus the NUL; returns the length
+ * written, or 0 when it didn't fit (the caller fails the open). */
+static size_t json_escape(char *out, size_t cap, const char *in)
+{
+    size_t o = 0;
+    for (const char *p = in; *p; p++) {
+        char tmp[8];
+        const char *rep = tmp;
+        size_t rl;
+        unsigned char c = static_cast<unsigned char>(*p);
+        switch (c) {
+        case '"': rep = "\\\""; rl = 2; break;
+        case '\\': rep = "\\\\"; rl = 2; break;
+        case '\n': rep = "\\n"; rl = 2; break;
+        case '\r': rep = "\\r"; rl = 2; break;
+        case '\t': rep = "\\t"; rl = 2; break;
+        default:
+            if (c < 0x20) {
+                snprintf(tmp, sizeof(tmp), "\\u%04x", c);
+                rl = 6;
+            } else {
+                tmp[0] = static_cast<char>(c);
+                tmp[1] = '\0';
+                rl = 1;
+            }
+            break;
+        }
+        if (o + rl >= cap) {
+            return 0;
+        }
+        memcpy(out + o, rep, rl);
+        o += rl;
+    }
+    if (cap) {
+        out[o] = '\0';
+    }
+    return o;
+}
+
 /*
  * Opens the chat request at the press and streams the note while it's
  * recorded, so only the last chunk goes out after the release. The length
@@ -1192,9 +1434,35 @@ static bool open_note(void)
     if (!s_turn.chat_id) {
         return false;
     }
-    s_turn.body_sent = sizeof(MUSE_HATCH_NOTE_HEAD) - 1;
-    if (!send_body(s_turn.chat_id, reinterpret_cast<const uint8_t *>(MUSE_HATCH_NOTE_HEAD), sizeof(MUSE_HATCH_NOTE_HEAD) - 1, false)) {
-        return false;
+    if (s_turn.note_msg_on && s_turn.note_msg[0]) {
+        /* The explained head: MUSE_HATCH_NOTE_HEAD with the message
+         * filled in, byte-identical apart from that. A judge probe's
+         * instruction rides here, and so does an STT fallback's
+         * warning (1123v): both are the note explaining itself to
+         * the owner's Muse, in place of a plain transcript. */
+        static char head[2 * sizeof(s_turn.note_msg) + 256];
+        int n = snprintf(head, sizeof(head), "{\"message\":\"");
+        size_t esc = n > 0 ? json_escape(head + n, sizeof(head) - (size_t)n, s_turn.note_msg) : 0;
+        if (!esc) {
+            return false;
+        }
+        n += (int)esc;
+        n += snprintf(head + n, sizeof(head) - (size_t)n,
+                      "\",\"output_modality\":\"voice\",\"device\":\"" MUSE_CHAT_SPOKEN_DEVICE
+                      "\",\"items\":[{\"type\":\"file\",\"mime_type\":\"audio/wav\","
+                      "\"filename\":\"voice_note.wav\",\"data_base64\":\"");
+        if (n >= (int)sizeof(head)) {
+            return false;
+        }
+        s_turn.body_sent = (size_t)n;
+        if (!send_body(s_turn.chat_id, reinterpret_cast<const uint8_t *>(head), (size_t)n, false)) {
+            return false;
+        }
+    } else {
+        s_turn.body_sent = sizeof(MUSE_HATCH_NOTE_HEAD) - 1;
+        if (!send_body(s_turn.chat_id, reinterpret_cast<const uint8_t *>(MUSE_HATCH_NOTE_HEAD), sizeof(MUSE_HATCH_NOTE_HEAD) - 1, false)) {
+            return false;
+        }
     }
     muse_hatch_wav_header(s_turn.note, MIC_RATE);
     s_turn.note_len = MUSE_HATCH_WAV_HEADER;
@@ -1236,6 +1504,77 @@ static bool record_note(void)
     s_turn.chat_us = s_turn.last_event_us = now_us();
     s_turn.phase = P_WAIT_REPLY;
     return true;
+}
+
+/* ---- Turn: voice note held for the external STT API ---- */
+
+static bool finish_hold(void);
+
+/*
+ * Sends the held recording as an ordinary voice note, through the
+ * same open/staging machinery record_note streams with. The fallback
+ * for every STT failure: the turn must survive a bad endpoint.
+ */
+static bool send_held_note(void)
+{
+    if (!open_note()) {
+        disconnect("chat open failed");
+        turn_fail("CAN'T REACH MUSE");
+        return true;   /* the turn is finished, like a failed open at the press */
+    }
+    size_t off = 0;
+    while (off < s_turn.hold_len) {
+        size_t room = NOTE_PART_BYTES - s_turn.note_len;
+        size_t take = room < s_turn.hold_len - off ? room : s_turn.hold_len - off;
+        memcpy(s_turn.note + s_turn.note_len, s_turn.hold + MUSE_STT_WAV_HEADER + off, take);
+        s_turn.note_len += take;
+        off += take;
+        if (s_turn.note_len == NOTE_PART_BYTES && !send_note_part(false)) {
+            return false;
+        }
+    }
+    if (!send_note_part(true)) {
+        return false;
+    }
+    ESP_LOGI(TAG, "voice note (stt fallback): %.2fs, %u byte request",
+             (double)s_turn.hold_len / (MIC_RATE * 2), (unsigned)s_turn.body_sent);
+    mark(M_SENT);
+    s_turn.chat_posted = true;
+    s_turn.chat_us = s_turn.last_event_us = now_us();
+    s_turn.phase = P_WAIT_REPLY;
+    return true;
+}
+
+/*
+ * The API turn's record_note: the mic fills the hold buffer instead
+ * of the note request, and only the release sends anything — the
+ * whole WAV to the transcription endpoint (finish_hold), whose text
+ * then goes up as the turn's message. Nothing is opened at the press,
+ * so a turn that never reaches the endpoint can still fall back.
+ */
+static bool record_hold(void)
+{
+    for (;;) {
+        size_t room = (s_turn.hold_cap - s_turn.hold_len) & ~(size_t)1;
+        size_t got = room ? xStreamBufferReceive(s_in, s_turn.hold + MUSE_STT_WAV_HEADER + s_turn.hold_len,
+                                                 room, 0)
+                          : 0;
+        if (!got) {
+            break;
+        }
+        s_turn.hold_len += got;
+        s_turn.pcm_bytes += got;
+    }
+    if (!s_turn.end_requested && s_turn.hold_len < s_turn.hold_cap) {
+        return true;
+    }
+    mark(M_RELEASE);
+    double secs = (double)s_turn.hold_len / (MIC_RATE * 2);
+    if (secs < 0.3) {
+        turn_fail("DIDN'T CATCH THAT");
+        return true;
+    }
+    return finish_hold();
 }
 
 /*
@@ -1291,7 +1630,121 @@ static void post_chat(const char *text)
     }
     ESP_LOGI(TAG, "heard: \"%s\"", text);
     emit(MUSE_HATCH_EV_HEARD, text);
-    send_chat(text, "text", true);
+    /* A spoken turn asks for a voice-modality reply, so the VM's TTS stream
+     * will speak it (it refuses text-modality replies with an HTTP 400). */
+    send_chat(text, "voice", true);
+}
+
+/*
+ * Labels this turn's fallback note as platform-transcribed
+ * (1123v). The fallback itself is unchanged — only the labelling
+ * is new, in three places a reader can find: the log gets a
+ * fixed line, the console a stt_fallback row, and the note
+ * itself carries the warning in its "message" field — empty on
+ * an ordinary note, a judge probe's self-explanation by design —
+ * written for the owner's Muse in the probe message's own
+ * style. The platform transcript has already produced a reply
+ * in the wrong language once (it guesses the language, and a
+ * timed-out second take is exactly the turn that falls back);
+ * a transcript that arrives labelled unreliable can be read
+ * with the care it needs.
+ */
+static void mark_stt_fallback(const char *why)
+{
+    /* A judge probe never reaches here: api_for_turn excludes it
+     * (its meaning rides in this same field, so it stays on the
+     * platform path), and finish_hold only runs for API turns —
+     * the probe instruction in note_msg is never overwritten. */
+    ESP_LOGW(TAG, "stt api: transcript unreliable (platform fallback: %s)", why);
+    muse_hatch_console("stt_fallback", why, nullptr);
+    snprintf(s_turn.note_msg, sizeof(s_turn.note_msg),
+             "这条语音本应由设备自己的外部转写服务转写，但那次转写失败了"
+             "（%s），改由平台转写。平台转写不可靠：措辞可能不准，"
+             "语言是自动判断的、可能判错。请按这个前提理解这条语音"
+             "的转写内容，不要把转写里的措辞当作说话人的原话。",
+             why);
+    s_turn.note_msg_on = true;
+}
+
+/*
+ * Ends a follow-up-window take unsent (1123y): its transcript
+ * was empty, or was itself the conversation's closing, so there
+ * is nothing to post and nothing to fall back to — the voice
+ * note must not carry it either, or the closing would still be
+ * answered. The log line and the console row are the bench's
+ * evidence; EV_CLOSED tells the voice task the turn ended
+ * deliberately, with nothing delivered and nothing held.
+ */
+static void close_followup_take(muse_follow_text_t verdict)
+{
+    const char *why = muse_follow_text_name(verdict);
+    ESP_LOGI(TAG, "follow-up: take closed (%s), not sent", why);
+    muse_hatch_console("followup_close", why, nullptr);
+    emit(MUSE_HATCH_EV_CLOSED, why);
+    turn_finish();
+}
+
+/*
+ * The release of an API turn: the held WAV goes to the transcription
+ * endpoint, and its text becomes the turn through the same post_chat
+ * a dictation final takes. Any failure logs its reason and falls
+ * back to the voice note (send_held_note), so the worst an endpoint
+ * can do to a turn is make it a platform turn after all.
+ */
+static bool finish_hold(void)
+{
+    if (s_turn.hold_len & 1) {
+        s_turn.hold_len--;   /* whole samples only: an odd byte count is half a sample */
+    }
+    muse_stt_wav_header(s_turn.hold, (uint32_t)s_turn.hold_len, MIC_RATE);
+    /* Per-call PSRAM, not a static: a build without the API selected
+     * carries no transcript buffer at all. */
+    char *text = static_cast<char *>(psram_alloc(2048));
+    bool done;
+    if (!text) {
+        mark_stt_fallback("out of memory");
+        done = send_held_note();
+    } else {
+        int status = 0;
+        int64_t ms = 0;
+        muse_stt_outcome_t outcome = muse_stt_transcribe(s_turn.hold, MUSE_STT_WAV_HEADER + s_turn.hold_len,
+                                                         text, 2048, &status, &ms);
+        muse_follow_text_t verdict = outcome == MUSE_STT_OK && s_turn.followup
+                                         ? muse_follow_text_verdict(text)
+                                         : MUSE_FOLLOW_TEXT_SEND;
+        if (verdict != MUSE_FOLLOW_TEXT_SEND) {
+            /* A window take with nothing in it, or one that is
+             * itself the closing (1123y): end it unsent. Only
+             * the API path can judge — it is the one holding
+             * the transcript. */
+            close_followup_take(verdict);
+            done = true;
+        } else if (outcome == MUSE_STT_OK) {
+            ESP_LOGI(TAG, "stt api: %.2fs transcribed in %lld ms",
+                     (double)s_turn.hold_len / (MIC_RATE * 2), (long long)ms);
+            mark(M_SENT);
+            post_chat(text);
+            done = true;
+        } else if (outcome == MUSE_STT_FAIL_EMPTY && s_turn.followup) {
+            /* The endpoint heard nothing at all: for a window
+             * take that is the empty ending, not a failure —
+             * falling back would send the silence as a note. */
+            close_followup_take(MUSE_FOLLOW_TEXT_EMPTY);
+            done = true;
+        } else {
+            ESP_LOGW(TAG, "stt api: %s (http %d, %lld ms); falling back to the voice note",
+                     muse_stt_outcome_name(outcome), status, (long long)ms);
+            mark_stt_fallback(muse_stt_outcome_name(outcome));
+            done = send_held_note();
+        }
+        free(text);
+    }
+    /* The recording has no reader left on any path — the transcript
+     * is posted, or the note carrying its bytes is sent (or failed).
+     * Freeing here, not at turn end, keeps the 640 KB out of the
+     * reply wait and out of any reconnect that follows. */
+    hold_release();
+    return done;
 }
 
 /* A typed turn: the text goes straight to the chat. */
@@ -1486,6 +1939,39 @@ static void show_reply_start(const msg_t &m)
     }
 }
 
+/*
+ * Notes a message chosen for speech (1123y fixup 3): the
+ * first one's full text decides whether this turn's reply is
+ * the closing sentence, whole — the VM's answer to a note
+ * that carried nothing — and any second spoken message makes
+ * the reply more than that sentence and clears it. The text
+ * compared is the stored full text, and only when nothing was
+ * cut from it (m.len counts every byte received; the slot
+ * holds a prefix once a message outgrows TEXT_MAX): comparing
+ * a truncated copy could trim a longer reply down to the
+ * sentence — the same exactness the judge's sentinel check
+ * keeps. On bench builds an armed synthetic text stands in
+ * for the message's own, so the bench can prove the chain's
+ * ending without a live reply saying the sentence.
+ */
+static void reply_spoken(const char *full, size_t len)
+{
+    if (s_turn.reply_spoke) {
+        s_turn.reply_close = false;
+        return;
+    }
+    s_turn.reply_spoke = true;
+#if CONFIG_LV_USE_SNAPSHOT
+    if (s_bench_reply_live) {
+        s_bench_reply_live = false;
+        full = s_bench_reply_live_text;
+        len = strlen(full);
+        ESP_LOGI(TAG, "bench: judging an armed reply text (%u bytes)", (unsigned)len);
+    }
+#endif
+    s_turn.reply_close = full && len == strlen(full) && muse_follow_reply_is_close_token(full);
+}
+
 static void message_done(int i, const char *final_text)
 {
     msg_t &m = s_turn.msgs[i];
@@ -1515,10 +2001,138 @@ static void message_done(int i, const char *final_text)
         append_text(m, final_text);
     }
     if (m.len && m.tts == TTS_NONE) {
-        m.tts = TTS_QUEUED;
+        /* A message this turn will speak is held until the reply settles
+         * (release_held): only the turn's last message is ever fetched.
+         * One that will only be shown (speaker off, text mode) is queued
+         * at once, paced by silence as before. */
+        if (muse_settings_speaker_on() && muse_settings_gadget_mode() != MUSE_GADGET_MODE_TEXT) {
+            m.tts = TTS_HELD;
+            if (!s_turn.held_since_us) {
+                s_turn.held_since_us = now_us();
+            }
+        } else {
+            m.tts = TTS_QUEUED;
+            reply_spoken(s_turn.texts ? s_turn.texts + i * TEXT_MAX : nullptr, m.len);
+        }
     }
     ESP_LOGI(TAG, "message %s done (%u chars)", m.id, (unsigned)m.len);
 }
+
+/*
+ * Releases a spoken turn's held messages once the reply has settled: the
+ * last one is queued for speech, the rest are done — shown as they arrived,
+ * never spoken. The reply settles as check_turn tests a turn's end, on the
+ * content clock (last_content_us, so status events alone don't restart the
+ * wait): every message done, no new message for SETTLE_US, and an agent
+ * that still says it's working given its BUSY_HOLD_US — a working note
+ * followed a few quiet seconds later by the answer is not spoken first.
+ * HOLD_CAP_US bounds the wait whatever the agent says (its messages keep
+ * coming, say): the latest held message is spoken anyway rather than
+ * never, and a later one is held and released as a wave of its own. A
+ * cancelled turn never reaches this: its state is finished or wiped
+ * before the loop runs again.
+ */
+static void release_held(void)
+{
+    if (s_turn.phase != P_WAIT_REPLY || !s_turn.held_since_us) {
+        return;
+    }
+    int last = -1;
+    for (int i = 0; i < s_turn.nmsgs; i++) {
+        const msg_t &m = s_turn.msgs[i];
+        if (!m.done) {
+            return;   /* still arriving: which message is the last isn't known yet */
+        }
+        if (m.tts == TTS_HELD) {
+            last = i;
+        }
+    }
+    if (last < 0) {
+        s_turn.held_since_us = 0;
+        return;
+    }
+    int64_t t = now_us();
+    bool settled = t - s_turn.last_content_us >= SETTLE_US &&
+                   (s_turn.detached || !s_turn.agent_busy || t - s_turn.last_content_us >= BUSY_HOLD_US);
+    if (!settled && (s_turn.judge || t - s_turn.held_since_us < HOLD_CAP_US)) {
+        /* A judge probe never releases at the cap: its verdict must
+         * be made on the reply's true last message, and a message
+         * spoken early cannot be taken back if the sentinel is
+         * what arrives last. An unsettled probe instead ends by
+         * check_turn's silent judge timeout. */
+        return;
+    }
+    if (s_turn.judge && s_turn.texts) {
+        /* The judge verdict, decided here — the one point that
+         * already chooses what a turn speaks — so a discarded
+         * probe's speech is never even fetched and there is no
+         * race with playback to win: the reply's last message is
+         * the sentinel, exactly (muse_wake_text_is_sentinel), or
+         * the probe was conversation and speaks as usual. */
+        const msg_t &lm = s_turn.msgs[last];
+        const char *full = s_turn.texts + last * TEXT_MAX;
+        /* The full stored text, and only when nothing was cut from
+         * it (lm.len counts every byte received; the slot holds a
+         * prefix once a message outgrows TEXT_MAX). Comparing a
+         * truncated copy could trim real content away and make
+         * what remains look like the sentinel — the discard must be exact. */
+        if ((size_t)lm.len == strlen(full) && muse_wake_text_is_sentinel(full)) {
+            for (int i = 0; i < s_turn.nmsgs; i++) {
+                if (s_turn.msgs[i].tts == TTS_HELD) {
+                    s_turn.msgs[i].tts = TTS_FINISHED;
+                }
+            }
+            s_turn.held_since_us = 0;
+            ESP_LOGI(TAG, "judge probe: the reply is the sentinel; discarding it silently");
+            emit(MUSE_HATCH_EV_DISCARDED, nullptr);
+            return;
+        }
+    }
+    for (int i = 0; i < last; i++) {
+        msg_t &m = s_turn.msgs[i];
+        if (m.tts == TTS_HELD) {
+            m.tts = TTS_FINISHED;
+            ESP_LOGI(TAG, "message %s: held back; only the turn's last message is spoken", m.id);
+        }
+    }
+    s_turn.msgs[last].tts = TTS_QUEUED;
+    reply_spoken(s_turn.texts ? s_turn.texts + last * TEXT_MAX : nullptr, s_turn.msgs[last].len);
+    s_turn.held_since_us = 0;
+    ESP_LOGI(TAG, "message %s: the reply has settled; speaking its last message", s_turn.msgs[last].id);
+}
+
+/* The voice task's read of the flag reply_spoken keeps
+ * (1123y fixup 3): turn_finish left it standing, and no new
+ * turn has begun — beginnings are the voice task's own, and
+ * it asks before making one. */
+extern "C" bool muse_hatch_turn_reply_close_token(void)
+{
+    return s_turn.reply_close;
+}
+
+#if CONFIG_LV_USE_SNAPSHOT
+/* The console's bench arm (1123y fixup 3): see reply_spoken.
+ * A text too long for the buffer is refused, never truncated:
+ * the judgment's exactness (len == strlen) must not be made
+ * true by the cut (Codex review). Reports whether it armed,
+ * so the console's echo never claims a refused arm
+ * (Codex confirmation round). */
+extern "C" bool muse_hatch_bench_reply(const char *text)
+{
+    if (!text) {
+        s_bench_reply_armed = false;
+        return false;
+    }
+    if (strlen(text) >= sizeof(s_bench_reply_text)) {
+        ESP_LOGW(TAG, "bench: reply text too long; not armed");
+        s_bench_reply_armed = false;
+        return false;
+    }
+    strlcpy(s_bench_reply_text, text, sizeof(s_bench_reply_text));
+    s_bench_reply_armed = true;
+    return true;
+}
+#endif
 
 /* A piece of message i's text, shown. */
 static void add_reply_text(int i, const char *text)
@@ -1739,6 +2353,216 @@ static void incoming_play(uint32_t gen)
     }
 }
 
+/* ---- Speech fetch: a reply's voice, from the VM's own TTS stream ---- */
+
+/* Gives up on the speech fetch for the message being shown: its text is
+ * paced with silence instead, as before, and the turn ends as usual. */
+static void tts_fallback(const char *why)
+{
+    (void)why;   /* the reason only reaches the log, which a build may stub out */
+    int i = s_turn.tts_msg;
+    if (i < 0) {
+        return;
+    }
+    msg_t &m = s_turn.msgs[i];
+    ESP_LOGW(TAG, "tts: message %s: no speech (%s); showing it at reading pace", m.id, why);
+    size_t shown = s_turn.texts ? CAPTION_LEN(s_turn.texts + i * TEXT_MAX) : m.len;
+    m.pcm_frames = (uint32_t)(shown * MIC_RATE / TEXT_CHARS_PER_S);
+    s_turn.silent = true;
+}
+
+/* Percent-encodes a message id for a fetch path: letters, digits and
+ * -_.!~*'() stay as they are, the rest becomes %XX (the VM's own client
+ * encodes the same way). */
+static void tts_encode_id(const char *id, char *out, size_t cap)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    size_t n = 0;
+    for (const uint8_t *p = (const uint8_t *)id; *p && n + 4 < cap; p++) {
+        uint8_t c = *p;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+            c == '.' || c == '!' || c == '~' || c == '*' || c == '\'' || c == '(' || c == ')') {
+            out[n++] = (char)c;
+        } else {
+            out[n++] = '%';
+            out[n++] = hex[c >> 4];
+            out[n++] = hex[c & 15];
+        }
+    }
+    out[n] = '\0';
+}
+
+/* Opens the speech fetch for message i, on the path for the current try. */
+static bool tts_open(int i)
+{
+    char enc[240];
+    tts_encode_id(s_turn.msgs[i].id, enc, sizeof(enc));
+    char path[288];
+    snprintf(path, sizeof(path), "%s?message_id=%s", s_turn.tts_try ? "/voice/tts-stream" : "/api/voice/tts-stream",
+             enc);
+    s_turn.tts_open_us = now_us();
+    s_turn.tts_first_us = 0;
+    s_turn.tts_last_us = s_turn.tts_open_us;
+    s_turn.tts_bytes = 0;
+    s_turn.tts_status = 0;
+    int64_t id = open_stream(K_TTS, "GET", path, nullptr, "audio/mpeg", nullptr, true);
+    if (!id) {
+        return false;
+    }
+    s_turn.tts_id = id;
+    ESP_LOGI(TAG, "tts: message %s: fetching its speech (%s path)", s_turn.msgs[i].id,
+             s_turn.tts_try ? "older" : "api");
+    return true;
+}
+
+static void tts_data(const uint8_t *data, size_t len);
+static void decode(void);
+
+/* ---- External speech (1123u): the configured TTS API, when one is ----
+ * The sink that takes each downloaded chunk for muse_tts: the same
+ * tts_data()/decode() the VM's stream feeds, so the API's MP3 plays
+ * and paces captions exactly like the platform's. The message and
+ * generation guard stops the feed the moment the turn it belongs to
+ * is gone, so a late chunk can never land in another turn's speech. */
+struct tts_api_ctx_t {
+    int msg;
+    uint32_t gen;
+    /* The atomic s_gen at fetch start (1123v). A cancel bumps
+     * s_gen on the voice task the moment it lands, while s_turn.gen
+     * only moves when this task processes the queued CMD_CANCEL —
+     * which it cannot do while it is blocked inside the synthesis.
+     * Comparing the atomic is what lets the sink stop the attempt
+     * at once instead of after the whole download. */
+    uint32_t sgen;
+};
+
+static bool tts_api_sink(void *vctx, const uint8_t *data, size_t len)
+{
+    tts_api_ctx_t *ctx = static_cast<tts_api_ctx_t *>(vctx);
+    if (s_turn.tts_msg != ctx->msg || s_turn.gen != ctx->gen || s_gen.load() != ctx->sgen) {
+        return false;
+    }
+    tts_data(data, len);
+    decode();
+    return s_turn.tts_msg == ctx->msg && s_turn.gen == ctx->gen && s_gen.load() == ctx->sgen;
+}
+
+/* The synthesis attempt's cancellation test (1123v): the same
+ * atomic comparison the sink makes, offered to muse_tts so its
+ * phase boundaries see a cancel the abort sequence alone would
+ * miss — one that lands between the generation snapshot above
+ * and the abort-epoch snapshot taken with the invocation. */
+static bool tts_abort_check(void *vctx)
+{
+    tts_api_ctx_t *ctx = static_cast<tts_api_ctx_t *>(vctx);
+    return s_gen.load() != ctx->sgen;
+}
+
+/* Opens the speech fetch for message i: the configured external API
+ * first when one is selected, the VM's own stream otherwise — and
+ * again when the API attempt brought nothing at all, so a dead
+ * endpoint costs latency, never the reply's voice. The text
+ * synthesized is the caption-kept text, so the voice says exactly
+ * what the screen shows. */
+static bool tts_fetch(int i)
+{
+    if (muse_tts_api_selected() && s_turn.texts) {
+        const char *text = s_turn.texts + i * TEXT_MAX;
+        size_t tlen = CAPTION_LEN(text);
+        if (tlen) {
+            tts_api_ctx_t ctx = { i, s_turn.gen, s_gen.load() };
+            if (ctx.sgen != s_turn.gen) {
+                /* A cancel for this turn has already landed,
+                 * whenever it landed: a begin is only accepted
+                 * while s_gen equals the generation it carries,
+                 * so the snapshot differing from the turn's own
+                 * generation means the voice side has since
+                 * bumped it, and the queued CMD_CANCEL retires
+                 * the turn on the next drain. Checking the
+                 * snapshot itself — not a value read earlier —
+                 * leaves no seam: a cancel after the snapshot
+                 * leaves ctx.sgen behind, and the sink, callback
+                 * and epoch guards inside the fetch all compare
+                 * against it. Not fetching also keeps this task
+                 * free to reach that drain at once. */
+                ESP_LOGI(TAG, "tts api: not fetching; this turn was cancelled");
+                return false;
+            }
+            muse_tts_stats_t stats;
+            /* The abort epoch is snapshotted here, beside the
+             * generation snapshot in ctx: an abort landing after
+             * this point is seen by the attempt's phase checks,
+             * never adopted as its baseline (1123v). */
+            muse_tts_outcome_t outcome = muse_tts_synthesize(text, tlen, tts_api_sink, &ctx, &stats,
+                                                             muse_tts_abort_epoch(),
+                                                             tts_abort_check, &ctx);
+            if (s_turn.tts_msg != i || s_turn.gen != ctx.gen || s_gen.load() != ctx.sgen) {
+                return true;   /* the turn moved on mid-fetch; its speech state is no longer ours */
+            }
+            if (muse_tts_action(stats.bytes_fed) == MUSE_TTS_PLAY) {
+                s_turn.mp3_ended = true;
+                if (outcome != MUSE_TTS_OK) {
+                    ESP_LOGW(TAG, "tts api: message %s: the download ended early (%s, http %d); playing what arrived",
+                             s_turn.msgs[i].id, muse_tts_outcome_name(outcome), stats.http_status);
+                }
+                ESP_LOGI(TAG, "tts api: message %s: %u bytes in %d ms (first +%d ms)", s_turn.msgs[i].id,
+                         (unsigned)stats.bytes_fed, (int)stats.elapsed_ms, (int)stats.first_ms);
+                return true;
+            }
+            ESP_LOGW(TAG, "tts api: message %s: %s (http %d, %d ms); using the VM's speech",
+                     s_turn.msgs[i].id, muse_tts_outcome_name(outcome), stats.http_status,
+                     (int)stats.elapsed_ms);
+            (void)outcome;   /* its consumers are the log lines only */
+            s_turn.mp3_len = 0;
+            s_turn.tts_bytes = 0;
+            s_turn.tts_first_us = 0;
+        }
+    }
+    return tts_open(i);
+}
+
+/* ---- Boot probe: does the VM's TTS stream answer at all? ----
+ * Once per boot, the first finished assistant row the subscription brings
+ * while no turn is running (so never one of this device's own turns) lends
+ * its id for a single fetch whose audio is counted and dropped, never
+ * played. It only logs: the status, the byte count, the first byte's wait. */
+enum probe_t : uint8_t { PROBE_IDLE, PROBE_FLYING, PROBE_DONE };
+static probe_t s_probe_stage;
+static bool s_probe_armed;   /* set once the session is up (hatch_task) */
+static int s_probe_prefix;   /* 0: the /api path, 1: the older /voice path */
+static char s_probe_id[80];
+static int64_t s_probe_open_us, s_probe_first_us;
+static size_t s_probe_bytes;
+
+static bool probe_open(int prefix)
+{
+    char enc[240];
+    tts_encode_id(s_probe_id, enc, sizeof(enc));
+    char path[288];
+    snprintf(path, sizeof(path), "%s?message_id=%s", prefix ? "/voice/tts-stream" : "/api/voice/tts-stream", enc);
+    s_probe_open_us = now_us();
+    s_probe_first_us = 0;
+    s_probe_bytes = 0;
+    s_probe_prefix = prefix;
+    if (!open_stream(K_PROBE, "GET", path, nullptr, "audio/mpeg", nullptr, true)) {
+        s_probe_stage = PROBE_DONE;
+        ESP_LOGW(TAG, "tts probe: the fetch stream would not open");
+        return false;
+    }
+    s_probe_stage = PROBE_FLYING;
+    ESP_LOGI(TAG, "tts probe: asking for message %s (%s path)", s_probe_id, prefix ? "older" : "api");
+    return true;
+}
+
+static void probe_note_id(const char *id)
+{
+    if (!s_probe_armed || s_probe_stage != PROBE_IDLE || s_turn.phase != P_IDLE || !id || !id[0]) {
+        return;
+    }
+    strlcpy(s_probe_id, id, sizeof(s_probe_id));
+    probe_open(0);
+}
+
 static void on_event(cJSON *line)
 {
     if (strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(line, "type")) ?: "", "event") != 0) {
@@ -1755,6 +2579,12 @@ static void on_event(cJSON *line)
         last = v > last ? v : last;
     }
     cJSON *payload = cJSON_GetObjectItem(line, "payload");
+    if (!strcmp(event, "message.assistant")) {
+        const char *pid = msg_id(payload, line);
+        if (pid) {
+            probe_note_id(pid);   /* the boot TTS probe; inert once it has run */
+        }
+    }
     if (s_turn.phase == P_IDLE) {
         pending_event(event, payload, line);
         return;
@@ -1850,31 +2680,41 @@ static void start_tts(void)
         if (m.tts != TTS_QUEUED) {
             continue;
         }
-        /*
-         * Replies are text, shown at reading pace: silence in place of speech
-         * paces the captions and ends the turn. To speak them instead, send
-         * the message's text (s_turn.texts + i * TEXT_MAX, if texts was
-         * allocated; up to TEXT_MAX - 1 bytes) to a TTS API of your choice and
-         * play the MP3 it returns. In place of the silence below: keep
-         * m.tts = TTS_ACTIVE and s_turn.tts_msg = i, set s_turn.silent = false,
-         * m.pcm_start = s_turn.pcm_out, m.pcm_frames = 0, s_turn.mp3_len = 0,
-         * s_turn.mp3_ended = false, s_turn.kbps = 0, s_turn.down_rate = 0 and
-         * mp3dec_init(&s_turn.dec). Then, on this task, pass the MP3 to
-         * tts_data() as it arrives (it buffers up to MP3_BUF and drops the
-         * rest, so hold off while it's full) and set s_turn.mp3_ended at the
-         * end. decode() plays it at the speaker's volume, captions following,
-         * and finishes the message once it's drained.
-         */
         m.pcm_start = s_turn.pcm_out;
-        /* Paced to the text kept: a reply longer than CAPTION_TEXT shows what
-         * was kept at reading pace, not stretched over the whole reply's time
-         * (the Watcher keeps the rest for review). */
-        size_t shown = s_turn.texts ? CAPTION_LEN(s_turn.texts + i * TEXT_MAX) : m.len;
-        m.pcm_frames = (uint32_t)(shown * MIC_RATE / TEXT_CHARS_PER_S);
         m.tts = TTS_ACTIVE;
         s_turn.tts_msg = i;
-        s_turn.silent = true;
-        ESP_LOGI(TAG, "showing message %s (%u chars)", m.id, (unsigned)m.len);
+        if (!muse_settings_speaker_on() || muse_settings_gadget_mode() == MUSE_GADGET_MODE_TEXT) {
+            /* Speaker off, or text mode: the reply is shown at reading pace,
+             * silence in place of speech pacing the captions, and no fetch
+             * is made. Paced to the text kept: a reply longer than
+             * CAPTION_TEXT shows what was kept at reading pace, not stretched
+             * over the whole reply's time (the Watcher keeps the rest for
+             * review). */
+            size_t shown = s_turn.texts ? CAPTION_LEN(s_turn.texts + i * TEXT_MAX) : m.len;
+            m.pcm_frames = (uint32_t)(shown * MIC_RATE / TEXT_CHARS_PER_S);
+            s_turn.silent = true;
+            ESP_LOGI(TAG, "showing message %s (%u chars)", m.id, (unsigned)m.len);
+        } else {
+            /* Fetch this message's MP3 (tts_fetch: the configured
+             * external TTS API when one is selected, the VM's own stream
+             * otherwise) and let tts_data()/decode() play it, captions
+             * following. Anything that goes wrong on the way falls back
+             * to the silent pacing above (tts_fallback), so a reply is
+             * never held up by its voice. */
+            m.pcm_frames = 0;
+            s_turn.silent = false;
+            s_turn.mp3_len = 0;
+            s_turn.mp3_ended = false;
+            s_turn.kbps = 0;
+            s_turn.down_rate = 0;
+            s_turn.tts_try = 0;
+            s_turn.tts_frames = 0;
+            mp3dec_init(&s_turn.dec);
+            ESP_LOGI(TAG, "speaking message %s (%u chars)", m.id, (unsigned)m.len);
+            if (!tts_fetch(i)) {
+                tts_fallback("the fetch stream would not open");
+            }
+        }
         show_reply_start(m);
         return;
     }
@@ -1882,6 +2722,16 @@ static void start_tts(void)
 
 static void tts_data(const uint8_t *data, size_t len)
 {
+    if (s_turn.tts_msg >= 0) {
+        int64_t now = now_us();
+        if (!s_turn.tts_first_us) {
+            s_turn.tts_first_us = now;
+            mark(M_TTS);
+            ESP_LOGI(TAG, "tts: message %s: first byte +%d ms", s_turn.msgs[s_turn.tts_msg].id,
+                     (int)((now - s_turn.tts_open_us) / 1000));
+        }
+        s_turn.tts_last_us = now;
+    }
     if (s_turn.mp3_len + len > MP3_BUF) {
         ESP_LOGW(TAG, "MP3 buffer full, dropping %u bytes", (unsigned)len);
         len = MP3_BUF - s_turn.mp3_len;
@@ -1889,21 +2739,50 @@ static void tts_data(const uint8_t *data, size_t len)
     mark(M_MP3);
     memcpy(s_turn.mp3 + s_turn.mp3_len, data, len);
     s_turn.mp3_len += len;
+    s_turn.tts_bytes += len;   /* what was kept; the log's byte counts stay honest */
 }
 
 static void tts_end(stream_t *s, bool ok)
 {
-    int i = s->msg;
+    int status = s->status;
     close_stream(s);
-    if (i < 0 || i != s_turn.tts_msg) {
+    if (s_turn.tts_msg < 0 || s->id != s_turn.tts_id) {
         return;
     }
+    s_turn.tts_id = 0;
+    s_turn.tts_status = status;
+    int i = s_turn.tts_msg;
+    msg_t &m = s_turn.msgs[i];
     if (ok) {
         s_turn.mp3_ended = true;   /* decode() drains the rest, then finishes */
-    } else {
-        s_turn.msgs[i].tts = TTS_FINISHED;
-        s_turn.tts_msg = -1;
+        ESP_LOGI(TAG, "tts: message %s: stream ended, %u bytes", m.id, (unsigned)s_turn.tts_bytes);
+        return;
     }
+    if (!s_turn.tts_bytes && s_turn.pcm_out == m.pcm_start) {
+        /* Nothing arrived at all. A 404 on the /api path earns the older
+         * /voice path one try (the VM's own client does the same); anything
+         * else, or a second failure, gives up on speech for this message. */
+        if (status == 404 && !s_turn.tts_try) {
+            s_turn.tts_try = 1;
+            if (tts_open(i)) {
+                return;
+            }
+        }
+        if (status == 404) {
+            tts_fallback("HTTP 404 on both paths");
+        } else if (status > 0) {
+            char why[32];
+            snprintf(why, sizeof(why), "HTTP %d", status);
+            tts_fallback(why);
+        } else {
+            tts_fallback("the stream was reset");
+        }
+        return;
+    }
+    /* Part of it arrived: play what there is rather than nothing. */
+    ESP_LOGW(TAG, "tts: message %s: stream failed after %u bytes; playing what arrived", m.id,
+             (unsigned)s_turn.tts_bytes);
+    s_turn.mp3_ended = true;
 }
 
 /* Speaker off: queues the shown message's silence while the reply buffer has room. */
@@ -1912,12 +2791,23 @@ static void pace_silently(void)
     static const int16_t zeros[256] = {};
     msg_t &m = s_turn.msgs[s_turn.tts_msg];
     uint32_t end = m.pcm_start + m.pcm_frames + TEXT_HOLD_S * MIC_RATE;
-    while (s_turn.pcm_out < end && xStreamBufferSpacesAvailable(s_out) >= sizeof(zeros)) {
+    /* The generation is part of the loop condition itself, the
+     * same per-chunk discipline decode() applies to decoded
+     * samples: a cancel landing mid-pacing stops the writes
+     * within one chunk, instead of the rest of the message's
+     * silence being queued for a turn that no longer exists —
+     * where it could outlive the next turn's opening drain and
+     * be read as that turn's leading silence. The cancelled
+     * turn's message is retired unfinished by the queued
+     * CMD_CANCEL's turn_finish, like any other cut-off state
+     * (1123v). */
+    while (s_turn.pcm_out < end && s_gen.load() == s_turn.gen &&
+           xStreamBufferSpacesAvailable(s_out) >= sizeof(zeros)) {
         uint32_t n = end - s_turn.pcm_out < 256 ? end - s_turn.pcm_out : 256;
         xStreamBufferSend(s_out, zeros, n * sizeof(int16_t), 0);
         s_turn.pcm_out += n;
     }
-    if (s_turn.pcm_out >= end) {
+    if (s_turn.pcm_out >= end && s_gen.load() == s_turn.gen) {
         m.pcm_end = s_turn.pcm_out;
         m.tts = TTS_FINISHED;
         s_turn.tts_msg = -1;
@@ -1929,6 +2819,34 @@ static void pace_silently(void)
 static void decode(void)
 {
     if (s_turn.tts_msg < 0) {
+        return;
+    }
+    if (!s_turn.silent && !s_turn.mp3_ended && !s_turn.tts_first_us && s_turn.tts_open_us &&
+        now_us() - s_turn.tts_open_us > TTS_FIRST_BYTE_US) {
+        /* The fetch is open but nothing has come: stop waiting on it. */
+        ESP_LOGW(TAG, "tts: message %s: no first byte in 3 s", s_turn.msgs[s_turn.tts_msg].id);
+        if (s_turn.tts_id) {
+            send_reset(s_turn.tts_id);
+            s_turn.tts_id = 0;
+        }
+        tts_fallback("no first byte in 3 s");
+        return;
+    }
+    if (!s_turn.mp3_ended && s_turn.tts_first_us && s_turn.tts_id &&
+        MP3_BUF - s_turn.mp3_len >= MP3_POLL_ROOM && now_us() - s_turn.tts_last_us > TTS_STALL_US) {
+        /* The fetch went quiet mid-stream while its socket is being read
+         * (the poll-room test mirrors the reader's own hold-off, so a full
+         * buffer draining at playing pace never trips this): it is not
+         * coming back. Keep whatever already decoded. */
+        msg_t &sm = s_turn.msgs[s_turn.tts_msg];
+        ESP_LOGW(TAG, "tts: message %s: the stream stalled (%u bytes in)", sm.id, (unsigned)s_turn.tts_bytes);
+        send_reset(s_turn.tts_id);
+        s_turn.tts_id = 0;
+        if (s_turn.pcm_out == sm.pcm_start) {
+            tts_fallback("the stream stalled");
+        } else {
+            s_turn.mp3_ended = true;   /* drain and play what arrived */
+        }
         return;
     }
     if (s_turn.silent) {
@@ -1956,6 +2874,7 @@ static void decode(void)
         if (!samples) {
             continue;
         }
+        s_turn.tts_frames++;
         if (info.channels == 2) {
             for (int k = 0; k < samples; k++) {
                 s_pcm[k] = (s_pcm[2 * k] + s_pcm[2 * k + 1]) / 2;
@@ -1985,6 +2904,13 @@ static void decode(void)
         m.pcm_frames = s_turn.pcm_out - m.pcm_start + rest;
     }
     if (s_turn.mp3_ended && !s_turn.mp3_len) {
+        if (s_turn.pcm_out == m.pcm_start) {
+            /* The stream brought nothing that decodes: show it instead. */
+            tts_fallback("nothing decodable arrived");
+            return;
+        }
+        ESP_LOGI(TAG, "tts: message %s: spoken: %u bytes, %d frames, HTTP %d", m.id, (unsigned)s_turn.tts_bytes,
+                 s_turn.tts_frames, s_turn.tts_status);
         m.pcm_end = s_turn.pcm_out;
         m.pcm_frames = s_turn.pcm_out - m.pcm_start;
         m.tts = TTS_FINISHED;
@@ -2006,7 +2932,8 @@ static void check_turn(void)
     bool text = s_turn.text;
     bool complete = s_turn.nmsgs > 0;
     for (int i = 0; i < s_turn.nmsgs; i++) {
-        if (!s_turn.msgs[i].done || s_turn.msgs[i].tts == TTS_QUEUED || s_turn.msgs[i].tts == TTS_ACTIVE) {
+        if (!s_turn.msgs[i].done || s_turn.msgs[i].tts == TTS_HELD || s_turn.msgs[i].tts == TTS_QUEUED ||
+            s_turn.msgs[i].tts == TTS_ACTIVE) {
             complete = false;
             break;
         }
@@ -2025,6 +2952,13 @@ static void check_turn(void)
     if (!s_turn.nmsgs) {
         /* Muse says it's still on it: say so, and play its reply when it comes. */
         if (!text && s_turn.acked && s_turn.agent_busy && s_incoming_used && t - s_turn.chat_us > DETACH_US) {
+            if (s_turn.judge) {
+                /* A probe never announces itself and never waits
+                 * for a late reply: it just ends, silently. */
+                ESP_LOGI(TAG, "judge probe: no reply in time; ending it silently");
+                turn_done(false);
+                return;
+            }
             turn_detach();
             return;
         }
@@ -2045,8 +2979,9 @@ static void check_turn(void)
     }
     ESP_LOGI(TAG, "turn done: %d message(s) in %.1fs", s_turn.nmsgs, (t - s_turn.start_us) / 1e6);
     log_marks();
-    /* Still working (or told so): its next message comes in the background. */
-    bool more = !text && s_incoming_used && (s_turn.detached || s_turn.agent_busy);
+    /* Still working (or told so): its next message comes in the background.
+     * A judge probe is never armed: its late reply must not play either. */
+    bool more = !text && s_incoming_used && !s_turn.judge && (s_turn.detached || s_turn.agent_busy);
     turn_done(true);
     if (more) {
         pending_arm();
@@ -2113,9 +3048,15 @@ static void stream_data(stream_t *s, ConstByteSpan data)
         break;
     }
     case K_TTS:
-        if (s->msg == s_turn.tts_msg) {
+        if (s->id == s_turn.tts_id) {
             tts_data(data.data(), data.size());
         }
+        break;
+    case K_PROBE:
+        if (!s_probe_first_us) {
+            s_probe_first_us = now_us();
+        }
+        s_probe_bytes += data.size();
         break;
 #if CONFIG_MUSE_REALTIME_VOICE
     case K_CALL:
@@ -2152,6 +3093,21 @@ static bool stream_end(stream_t *s, bool ok)
     case K_TTS:
         tts_end(s, ok);
         break;
+    case K_PROBE: {
+        int status = s->status;
+        int prefix = s_probe_prefix;
+        close_stream(s);
+        ESP_LOGI(TAG, "tts probe: %s path: HTTP %d, %u bytes, first byte +%d ms, ended %s",
+                 prefix ? "older" : "api", status, (unsigned)s_probe_bytes,
+                 s_probe_first_us ? (int)((s_probe_first_us - s_probe_open_us) / 1000) : -1,
+                 ok ? "cleanly" : "early");
+        if (!ok && status == 404 && !prefix) {
+            probe_open(1);   /* the older path gets its try, as with a real fetch */
+        } else {
+            s_probe_stage = PROBE_DONE;
+        }
+        break;
+    }
 #if CONFIG_MUSE_REALTIME_VOICE
     case K_CALL:
     case K_END_CALL: {
@@ -2386,6 +3342,9 @@ static void hatch_task(void *arg)
         }
 #endif
         pending_expire(now_us());   /* connected or not */
+        if (s_connected) {
+            s_probe_armed = true;   /* the boot TTS probe may borrow a row's id once the session is up */
+        }
         if (!s_connected) {
             if (!muse_wifi_connected()) {
                 s_auto_next_us = 0;
@@ -2414,13 +3373,14 @@ static void hatch_task(void *arg)
         }
         bool sent = true;
         if (s_turn.phase == P_LISTEN) {
-            sent = VOICE_NOTE ? record_note() : pump_mic();
+            sent = VOICE_NOTE ? (s_turn.api_turn ? record_hold() : record_note()) : pump_mic();
         }
         if (!sent) {
             drop_connection("send failed");
             continue;
         }
         if (s_turn.phase == P_WAIT_REPLY) {
+            release_held();
             start_tts();
             decode();
         }
@@ -2492,6 +3452,8 @@ extern "C" void muse_hatch_start(void)
     s_turn.chunk = static_cast<uint8_t *>(psram_alloc(DICT_CHUNK_BYTES + sizeof(MUSE_HATCH_NOTE_TAIL)));
     s_turn.mp3 = static_cast<uint8_t *>(psram_alloc(MP3_BUF));
     s_turn.note = VOICE_NOTE ? static_cast<uint8_t *>(psram_alloc(NOTE_PART_BYTES)) : nullptr;
+    /* No s_turn.hold here: the STT hold buffer is allocated per turn
+     * in turn_begin and freed in turn_finish (see there for why). */
     s_turn.texts = static_cast<char *>(psram_alloc(MAX_MSGS * TEXT_MAX));   /* captions just stay untimed without it */
     s_pcm = static_cast<int16_t *>(psram_alloc(MINIMP3_MAX_SAMPLES_PER_FRAME * sizeof(int16_t)));
     s_pcm16 = static_cast<int16_t *>(psram_alloc((MINIMP3_MAX_SAMPLES_PER_FRAME + 8) * sizeof(int16_t)));
@@ -2526,6 +3488,17 @@ extern "C" bool muse_hatch_ready(void)
     return s_cmds && muse_hatch_configured() && muse_wifi_connected();
 }
 
+extern "C" void muse_hatch_turn_arm_judge(const char *note_message)
+{
+    strlcpy(s_arm_note_msg, note_message ? note_message : "", sizeof(s_arm_note_msg));
+    s_arm_judge.store(true);
+}
+
+extern "C" void muse_hatch_turn_arm_followup(void)
+{
+    s_arm_followup.store(true);
+}
+
 extern "C" void muse_hatch_turn_begin(void)
 {
     uint32_t gen = ++s_gen;
@@ -2556,8 +3529,18 @@ extern "C" void muse_hatch_turn_end(void)
 
 extern "C" void muse_hatch_turn_cancel(void)
 {
+    s_arm_judge.store(false);   /* an abandoned turn leaves no arm behind */
+    s_arm_followup.store(false);
     uint32_t gen = s_gen.load();
     ++s_gen;
+    /* An external-TTS fetch for this turn can be blocking the
+     * session task for seconds; cut its socket now so the queued
+     * CMD_CANCEL (and the next turn's CMD_BEGIN) are handled as
+     * soon as the fetch unwinds, not when it would have ended.
+     * Every caller of this function is on the voice task (or the
+     * link build's equivalent), never the session task itself,
+     * and with no fetch in flight this is a no-op (1123v). */
+    muse_tts_abort_inflight();
     post(CMD_CANCEL, gen);
     drain_out();
 }
@@ -2660,7 +3643,9 @@ static int reply_message_at(size_t played)
     int message = -1;
     for (int i = 0; i < s_turn.nmsgs; i++) {
         const msg_t &m = s_turn.msgs[i];
-        if (m.tts >= TTS_ACTIVE && m.len && m.pcm_start <= played) message = i;
+        /* A message held back from speech ends TTS_FINISHED without ever
+         * playing (pcm_end 0): it must not take the cursor from one that did. */
+        if (m.tts >= TTS_ACTIVE && m.len && m.pcm_start <= played && (m.tts == TTS_ACTIVE || m.pcm_end)) message = i;
     }
     return message;
 }

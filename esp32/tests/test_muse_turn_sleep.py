@@ -58,7 +58,9 @@ class TurnSleepTest(unittest.TestCase):
         cls.input = INPUT.read_text()
 
     def test_reply_loop_pokes_the_idle_clock(self):
-        reply = body(self.voice, "static bool hatch_reply(bool *delivered, bool incoming)")
+        # Since 1123o the loop lives in hatch_reply_impl (the plain
+        # hatch_reply is a two-line wrapper that forwards to it).
+        reply = body(self.voice, "static bool hatch_reply_impl(bool *delivered, bool incoming, bool judge, bool *discarded, bool *closed)")
         loop = reply[reply.index("for (;;)") :]
         self.assertIn("muse_state_poke()", loop)
 

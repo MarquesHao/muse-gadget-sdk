@@ -48,6 +48,10 @@ typedef enum {
     MUSE_SETTING_HATCH,
     MUSE_SETTING_VOICE_NOTES,
     MUSE_SETTING_GADGET_MODE,
+    MUSE_SETTING_LANG,
+    MUSE_SETTING_STANDBY,      /* on/off or brightness: polled where used */
+    MUSE_SETTING_WAKE,         /* on/off, mode or word: stored, not yet read */
+    MUSE_SETTING_FOLLOWUP,     /* continuous conversation on/off: polled where used */
 } muse_setting_t;
 
 typedef void (*muse_setting_cb_t)(muse_setting_t what);
@@ -60,6 +64,32 @@ bool muse_settings_speaker_on(void);    /* off: replies are shown, not played */
 int muse_settings_mic_gain(void);       /* dB, 0..MUSE_MIC_GAIN_MAX */
 int muse_settings_brightness(void);     /* 10..100 */
 int muse_settings_sleep_s(void);        /* 0 = never */
+/* Charging-upright standby (Sleep page): off disables the feature
+ * entirely; the brightness is the percentage of the normal brightness
+ * the sleeping face runs at while standby holds the screen on. */
+bool muse_settings_standby_on(void);
+int muse_settings_standby_brightness(void);   /* 10..100 */
+/* Seamless wake (Hugh, 2026-11-24 settings; feature in 1123o,
+ * 2026-11-25). The mode says what a detection does: WORD (0) =
+ * wake at once and take the next sentence as a turn; JUDGE (1) =
+ * record the next sentence and let Muse judge whether it was
+ * meant for the gadget before anything is said back. The wake
+ * word is fixed — "Hi Muse", the one trained model — so the
+ * stored wake_word value is legacy: kept in NVS so old saves load
+ * unchanged, read by nothing. */
+enum { MUSE_WAKE_MODE_WORD, MUSE_WAKE_MODE_JUDGE, MUSE_WAKE_MODE_COUNT };
+enum { MUSE_WAKE_WORD_HELLO, MUSE_WAKE_WORD_MUSE_HELLO, MUSE_WAKE_WORD_HI, MUSE_WAKE_WORD_COUNT };
+bool muse_settings_wake_on(void);   /* default off */
+int muse_settings_wake_mode(void);
+int muse_settings_wake_word(void);
+/* Continuous conversation (1123y): after a spoken reply, keep
+ * listening for the next sentence (the follow-up window) instead
+ * of ending the turn. On is the conversation Hugh has; off is
+ * one press, one sentence. The stored value rules at run time;
+ * its factory default is seeded by CONFIG_MUSE_FOLLOWUP_WINDOW
+ * (the formal build seeds off, the bench build on). */
+bool muse_settings_followup_on(void);
+void muse_settings_set_followup_on(bool on);
 /* Reply text size on small screens with full-screen replies. */
 enum { MUSE_TEXT_SMALL, MUSE_TEXT_MEDIUM, MUSE_TEXT_LARGE };
 int muse_settings_text_size(void);
@@ -68,14 +98,24 @@ bool muse_settings_ble_on(void);
 /* StopWatch: false selects realtime PTT; true selects voice notes only. */
 bool muse_settings_voice_notes(void);
 void muse_settings_set_voice_notes(bool on);
-/* The gadget's reply mode (project V1 three-mode switch), kept across
- * restarts: CALL = tap for a live voice call, hold for a voice note, replies
- * spoken; TEXT = voice notes only, replies shown and never played; MEETING =
- * records room audio to on-device WAV files until the talk button is pressed
- * again (V1.1 P2, muse_meeting.c). */
-enum { MUSE_GADGET_MODE_CALL, MUSE_GADGET_MODE_TEXT, MUSE_GADGET_MODE_MEETING, MUSE_GADGET_MODE_COUNT };
+/* The gadget's reply mode (project V1 mode switch), kept across
+ * restarts: CALL = tap for a live voice call, hold for a voice note,
+ * replies spoken; TEXT = voice notes only, replies shown and never
+ * played. (Meeting mode was removed in 1123p; a stored MEETING value
+ * clamps to TEXT on load, like any out-of-range value.) */
+enum { MUSE_GADGET_MODE_CALL, MUSE_GADGET_MODE_TEXT, MUSE_GADGET_MODE_COUNT };
 int muse_settings_gadget_mode(void);
 void muse_settings_set_gadget_mode(int mode);
+
+/* The screen's language (project V1.1 fix2): English or Chinese, switchable
+ * at run time in Settings and kept across restarts. Chinese applies only
+ * where a translation exists and a font can draw it (muse_lang_zh.c, the
+ * touch settings pages); anything else stays English. The default is
+ * Chinese when the build carries the Chinese tables
+ * (CONFIG_MUSE_GADGET_ZH), English otherwise. */
+enum { MUSE_LANG_EN, MUSE_LANG_ZH, MUSE_LANG_COUNT };
+int muse_settings_lang(void);
+void muse_settings_set_lang(int lang);
 
 void muse_settings_wifi(char ssid[MUSE_SSID_MAX + 1], char pass[MUSE_PASS_MAX + 1]);
 void muse_settings_hatch_host(char out[MUSE_HOST_MAX + 1]);
@@ -88,6 +128,11 @@ void muse_settings_set_speaker_on(bool on);
 void muse_settings_set_mic_gain(int db);
 void muse_settings_set_brightness(int pct);
 void muse_settings_set_sleep_s(int secs);
+void muse_settings_set_standby_on(bool on);
+void muse_settings_set_standby_brightness(int pct);
+void muse_settings_set_wake_on(bool on);
+void muse_settings_set_wake_mode(int mode);
+void muse_settings_set_wake_word(int word);
 void muse_settings_set_text_size(int size);
 void muse_settings_set_wifi_on(bool on);
 void muse_settings_set_ble_on(bool on);

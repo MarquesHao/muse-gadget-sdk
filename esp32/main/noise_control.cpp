@@ -919,6 +919,14 @@ static void clear_pending_json_body(pending_json_body &body) {
 
 enum class json_send_status { Pending, Complete, Failed };
 
+// When the current session's link.register frame finished being handed to
+// the transport (0 = not sent yet), stamped by send_json_body_chunk at its
+// Complete returns; the register ack deadline runs from here, not from
+// the session coming up. Declared in this span on purpose: the tunnel
+// tests extract everything from flush_outbound to the tunnel section
+// into a standalone TU, and the declaration must travel with the sender.
+static uint64_t s_register_sent_us = 0;
+
 // Send at most one complete BodyChunk per loop turn, yielding to RX, tunnel
 // traffic and WS keepalives between chunks even when DMA headroom stays high.
 // Pending preserves ownership and framing state; only an attempted send failure
@@ -930,6 +938,9 @@ static json_send_status send_json_body_chunk(esp_tls_t *tls, ClientSession &sess
     if (!body.json || body.json_len > UINT32_MAX
         || body.json_offset > body.json_len) return json_send_status::Failed;
     if (body.prefix_sent && body.json_offset == body.json_len) {
+        if (body.is_registration) {
+            s_register_sent_us = esp_timer_get_time();
+        }
         return json_send_status::Complete;
     }
     // Recheck both budgets before EVERY chunk, including retained registration:
@@ -979,6 +990,9 @@ static json_send_status send_json_body_chunk(esp_tls_t *tls, ClientSession &sess
 
     body.json_offset += n;
     body.prefix_sent = true;
+    if (last && body.is_registration) {
+        s_register_sent_us = esp_timer_get_time();
+    }
     return last ? json_send_status::Complete : json_send_status::Pending;
 }
 
@@ -1113,6 +1127,10 @@ struct req_stream {
     int64_t id;  // 0: free
     noise_ctrl_req_cb cb;
     void *ctx;
+    // Application-stream watchdog (noise_control.h): when the stream was
+    // opened, and whether any reply frame has arrived on it.
+    uint64_t opened_us;
+    bool any_reply;
 };
 
 static QueueHandle_t s_req_q = nullptr;
@@ -1137,6 +1155,9 @@ static bool req_put(const req_op &op, TickType_t wait) {
 }
 // Session-task-owned.
 static req_stream s_req_streams[REQ_MAX_STREAMS];
+// This session's request-stream tally for the application-stream watchdog.
+// Session-task-owned; reset as each session is set up.
+static noise_ctrl_req_watch_t s_req_watch;
 
 static req_stream *req_find(int64_t id) {
     for (auto &s : s_req_streams) {
@@ -1201,7 +1222,8 @@ static bool req_open(esp_tls_t *tls, ClientSession &session, req_op &op,
         return true;
     }
     ESP_LOGD(TAG, "request %lld: %s %s", (long long)op.id, verb, path);
-    *slot = {op.id, op.cb, op.ctx};
+    *slot = {op.id, op.cb, op.ctx,
+             static_cast<uint64_t>(esp_timer_get_time()), false};
     free(op.data);
     return flush_outbound(tls, session, ws_buf);
 }
@@ -1263,11 +1285,19 @@ static bool req_on_frame(const DecodedServiceFrame &frame) {
     if (!s) return true;
     req_stream cur = *s;
     if (frame.kind == ServiceFrameKind::Response) {
-        if (frame.response.end_body) *s = {};
+        s->any_reply = true;
+        if (frame.response.end_body) {
+            *s = {};
+            noise_ctrl_req_watch_stream_succeeded(&s_req_watch);
+        }
         cur.cb(cur.ctx, frame.response.status, frame.response.body.data(),
                frame.response.body.size(), frame.response.end_body);
     } else if (frame.kind == ServiceFrameKind::BodyChunk) {
-        if (frame.body_chunk.end_body) *s = {};
+        s->any_reply = true;
+        if (frame.body_chunk.end_body) {
+            *s = {};
+            noise_ctrl_req_watch_stream_succeeded(&s_req_watch);
+        }
         cur.cb(cur.ctx, 0, frame.body_chunk.data.data(),
                frame.body_chunk.data.size(), frame.body_chunk.end_body);
     } else if (frame.kind == ServiceFrameKind::Reset) {
@@ -2321,11 +2351,15 @@ static session_result_t run_session(stack_monitor_t *stack) {
     }
 
     req_end_all();
+#if CONFIG_HOMEHUB_DAEMON_REQUESTS
+    s_req_watch = {};
+#endif
 
     // 5. Queue link.register in the same slot as results so it too can pause
     // under DMA pressure while the event loop services RX and WS keepalives.
     {
         s_register_acked = false;
+        s_register_sent_us = 0;
         s_heartbeat_registered = false;
         char *reg_json = build_register_json();
         if (!reg_json) {
@@ -2522,6 +2556,64 @@ static session_result_t run_session(stack_monitor_t *stack) {
             }
         }
         if (error) break;
+
+        // Application-stream watchdog: the keepalives below only prove the
+        // transport answers, not that the daemon does — WS and tunnel pongs
+        // kept flowing through both recorded "connected but dead" incidents.
+        // Registration gets a deadline to be acked, a request stream gets a
+        // deadline to be answered at all, and a session whose streams die
+        // unanswered is rebuilt by the reconnect policy like any other
+        // silence (went_silent also leaves a stall probe behind).
+        {
+            const uint64_t now_us = esp_timer_get_time();
+            if (noise_ctrl_register_ack_timed_out(s_register_acked, now_us,
+                                                  session_up_us,
+                                                  s_register_sent_us)) {
+                ESP_LOGW(TAG, "link.register %s for %us; reconnecting",
+                         s_register_sent_us ? "unacked" : "unsent",
+                         (unsigned)((now_us - (s_register_sent_us
+                                                   ? s_register_sent_us
+                                                   : session_up_us))
+                                    / 1000000));
+                end_reason = "register ack timeout";
+                went_silent = true;
+                error = true;
+                break;
+            }
+#if CONFIG_HOMEHUB_DAEMON_REQUESTS
+            // Collect this turn's dead streams first, then fail them by id:
+            // req_fail runs the stream's callback synchronously, and neither
+            // the walk nor the tally may depend on what a callback does to
+            // the slots in the meantime.
+            int64_t dead_ids[REQ_MAX_STREAMS];
+            size_t dead_count = 0;
+            for (const auto &s : s_req_streams) {
+                if (s.id && noise_ctrl_req_stream_verdict(
+                                s.any_reply, now_us, s.opened_us)
+                                == NOISE_CTRL_WATCHDOG_FAIL_STREAM) {
+                    dead_ids[dead_count++] = s.id;
+                }
+            }
+            for (size_t i = 0; i < dead_count; i++) {
+                req_stream *s = req_find(dead_ids[i]);
+                if (!s) continue;
+                ESP_LOGW(TAG, "request %lld unanswered for %us; failing it",
+                         (long long)s->id,
+                         (unsigned)((now_us - s->opened_us) / 1000000));
+                req_fail(s);
+                noise_ctrl_req_watch_stream_failed(&s_req_watch);
+            }
+            if (noise_ctrl_session_watchdog_verdict(&s_req_watch, now_us,
+                                                    session_up_us)
+                    == NOISE_CTRL_WATCHDOG_RECONNECT) {
+                ESP_LOGW(TAG, "daemon requests unanswered all session; reconnecting");
+                end_reason = "daemon requests unanswered";
+                went_silent = true;
+                error = true;
+                break;
+            }
+#endif
+        }
 
         // TX: keep exactly one control message in flight across loop turns.
         // A paused slot prevents dequeue/serialization of the next result.

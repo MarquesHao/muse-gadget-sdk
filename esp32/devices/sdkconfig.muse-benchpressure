@@ -1,0 +1,5 @@
+# Bench stress only, loaded after devices/sdkconfig.muse-bench:
+# hold internal RAM across the boot-connect window so the cold-boot
+# stress bench can prove the boot audio/DMA race is gone (and that it
+# still bites without the fix). Never in a formal build.
+CONFIG_MUSE_BENCH_BOOT_PRESSURE=y

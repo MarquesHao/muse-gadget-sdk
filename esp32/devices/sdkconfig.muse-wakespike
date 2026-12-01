@@ -1,0 +1,18 @@
+# Wake-word spike overlay — LAST in the defaults chain, bench only.
+# Turns on the spike code, swaps in the bench partition table whose
+# ota_1 slot is relabelled as the ESP-SR model partition, and selects
+# the MultiNet7 English quantized model (runtime text commands:
+# "muse" / "hey muse"). Never part of a release profile.
+CONFIG_MUSE_WAKE_SPIKE=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_muse_gadget_spike.csv"
+# MultiNet5 quantised English: the second data point after MN7's
+# create() crashed on a 16,404-byte PSRAM item with only ~9 KB
+# largest block free in standby (2026-11-24 bench). MN7's line was
+# CONFIG_SR_MN_EN_MULTINET7_QUANT=y.
+CONFIG_SR_MN_EN_MULTINET5_SINGLE_RECOGNITION_QUANT8=y
+# With MultiNet linked, the app overflows the 4 MB ota_0 slot by
+# 4 KB (measured 2026-11-24: bin 0x401000 vs slot 0x400000). The
+# spike partition table rebalances the two slots instead (ota_0
+# 4.5 MB, model 3.5 MB — the packed models need 2.7 MB), so the
+# app itself builds exactly as the release does. The overflow is
+# one of the spike's findings for the formal integration.

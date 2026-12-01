@@ -79,6 +79,35 @@ void muse_hatch_set_resting(bool resting);
 /* Token set and Wi-Fi up: a press can start a turn. */
 bool muse_hatch_ready(void);
 
+/*
+ * Arms the next voice turn as a seamless-wake judge probe: its note
+ * carries `note_message` in the body's "message" field (a normal
+ * note's is empty), and if the reply's last message is exactly the
+ * sentinel (muse_wake_core.h), the session discards it at the
+ * settle — no speech is ever queued — and reports
+ * MUSE_HATCH_EV_DISCARDED instead. One-shot: consumed by the next
+ * muse_hatch_turn_begin(), cleared by muse_hatch_turn_cancel().
+ * Call before muse_hatch_turn_begin(). Backends without judge
+ * support accept and ignore it.
+ */
+void muse_hatch_turn_arm_judge(const char *note_message);
+
+/*
+ * Arms the next voice turn as a follow-up-window take (1123y):
+ * if that turn transcribes through the external STT API and the
+ * transcript is empty or a whole-take closing phrase, the
+ * session ends the turn unsent with MUSE_HATCH_EV_CLOSED
+ * instead of posting it — the conversation is over, and a sent
+ * closing would only draw a reply that reopens the window.
+ * One-shot like the judge arm: consumed by the next
+ * muse_hatch_turn_begin(), cleared by muse_hatch_turn_cancel().
+ * Call before muse_hatch_turn_begin(). Backends without an STT
+ * API path accept and ignore it; a turn that falls back to the
+ * platform voice note is never suppressed (the device never
+ * sees that transcript).
+ */
+void muse_hatch_turn_arm_followup(void);
+
 /* Press: connects if needed and starts streaming speech to the VM. */
 void muse_hatch_turn_begin(void);
 /* 16 kHz mono speech, in order, from press to release. */
@@ -96,6 +125,12 @@ typedef enum {
                             * drain remaining audio after either outcome */
     MUSE_HATCH_EV_ERROR,    /* turn failed; text says why */
     MUSE_HATCH_EV_SENT,     /* the VM has acknowledged the note */
+    MUSE_HATCH_EV_DISCARDED, /* judge probe: the reply was the sentinel, nothing was
+                              * queued for speech and nothing must be shown or said */
+    MUSE_HATCH_EV_CLOSED,   /* follow-up take (1123y): its transcript was empty or a
+                             * closing phrase, so the session ended the turn unsent;
+                             * text says which ("empty" / "closing phrase"). Nothing
+                             * was sent, nothing is owed a reply, nothing is held */
 } muse_hatch_ev_t;
 
 /* Non-blocking; copies the event's text. Events of cancelled turns are dropped. */
@@ -115,6 +150,38 @@ bool muse_hatch_incoming(void);
  * page. False until there's reply text to page.
  */
 bool muse_hatch_turn_caption(size_t played, char *out, size_t cap);
+
+/*
+ * Whether the turn whose reply just played spoke exactly the
+ * closing sentence and nothing else (1123y fixup 3): the VM
+ * answers a voice note its own transcription found empty or
+ * pure noise with 「好的，收到，结束通话。」 alone, and that
+ * reply — played as any reply — ends the conversation
+ * instead of opening the follow-up window. The session
+ * judges the message it chooses for speech
+ * (muse_follow_reply_is_close_token over its full,
+ * untruncated text; a second spoken message in the same
+ * turn clears it). Read after the turn's reply has played,
+ * before beginning another turn. Backends without the reply
+ * text (Link) always answer false.
+ */
+bool muse_hatch_turn_reply_close_token(void);
+
+/*
+ * Bench only (defined only in bench builds,
+ * CONFIG_LV_USE_SNAPSHOT, and only ever called from the
+ * console's bench gate there): arms a synthetic reply text,
+ * once, that the next turn's first message chosen for
+ * speech is judged by in place of its own — the arm is
+ * consumed by that turn's begin, like the session's other
+ * arms — so the bench can prove the closing sentence ends
+ * the chain without a live reply saying it. Reports
+ * whether it armed (an over-long text is refused). Formal
+ * builds compile neither the arm nor this definition's
+ * body of use; the declaration stays so the gate has one
+ * shape everywhere.
+ */
+bool muse_hatch_bench_reply(const char *text);
 
 /* Approximate progress at the same playback cursor as captions, 0..1.
  * message receives the current message index, or -1 before playback. Values

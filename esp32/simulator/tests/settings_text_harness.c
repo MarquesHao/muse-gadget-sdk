@@ -318,7 +318,9 @@ int main(int argc, char **argv)
         build_sound_page(s_tile);
         const char *title = child_text(s_sound, 0);
         if (test_board.mic_init) {
-            assert(!strcmp(title, "SOUND") && s_gain_sl && s_mic_bar && s_bright_sl);
+            /* The Sound page carries no brightness slider (Hugh,
+             * 2026-11-24): brightness lives on the Screen page. */
+            assert(!strcmp(title, "SOUND") && s_gain_sl && s_mic_bar && !s_bright_sl);
         } else {
             assert(!strcmp(title, "SCREEN") && !s_gain_sl && !s_mic_bar && s_bright_sl);
             assert(!strcmp(lv_label_get_text(s_bright_val), "60%"));

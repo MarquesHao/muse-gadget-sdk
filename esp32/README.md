@@ -275,6 +275,14 @@ Boards without PSRAM, like the classic ESP32 and the ESP32-C6, run without the
 home-network tunnel, which needs more memory than they have. Muse can still
 reach the device and control it.
 
+## Voice transcription
+
+A voice turn is transcribed before Muse can answer it, and who does
+that transcription is configurable: the platform default, a hosted
+speech-to-text API, a server of your own, or a re-transcription on the
+VM. [Voice transcription tiers](docs/voice-transcription.md) explains
+the four options, what each one costs and how to set it up.
+
 ## Power characterization
 
 Start at [Power profiling](docs/power/README.md). Read the

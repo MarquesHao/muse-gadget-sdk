@@ -1,0 +1,11 @@
+# XIP reclaim round experiment: app optimization PERF -> SIZE.
+# sdkconfig.defaults sets CONFIG_COMPILER_OPTIMIZATION_PERF=y; this
+# overlay sits later in the defaults chain and flips the choice.
+# The SPIRAM/XIP configuration is deliberately untouched: with
+# FETCH_INSTRUCTIONS + RODATA both on, spi_flash uses the
+# auto-suspend path (SPI_FLASH_CACHE_NO_DISABLE), which this
+# firmware's PSRAM-stack tasks silently rely on for NVS and
+# storage access. Shrinking the image is the safe reclaim: every
+# byte out of .text/.rodata is a byte less copied into PSRAM.
+# CONFIG_COMPILER_OPTIMIZATION_PERF is not set
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y

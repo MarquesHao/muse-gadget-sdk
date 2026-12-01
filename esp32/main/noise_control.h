@@ -50,6 +50,91 @@ static inline bool noise_ctrl_heartbeat_due(
            (!sent || now_us - last_sent_us >= NOISE_CTRL_HEARTBEAT_INTERVAL_US);
 }
 
+// ---- Session application-stream watchdog ----
+//
+// The keepalives only prove the transport is open: WebSocket pongs and tunnel
+// pongs keep flowing while the daemon's application streams are dead, so a
+// session can sit "connected" forever with every request unanswered. These
+// deadlines watch the application streams themselves. A daemon request that
+// gets no reply frame at all within NOISE_CTRL_REQ_DEADLINE_US is failed (its
+// caller keeps its usual retry), and link.register gets
+// NOISE_CTRL_REGISTER_SEND_TIMEOUT_US to be sent and, from the send,
+// NOISE_CTRL_REGISTER_ACK_TIMEOUT_US to be acked. A session whose request
+// streams keep dying unanswered — NOISE_CTRL_WATCHDOG_STRIKES of them in a
+// row — is torn down and rebuilt by the reconnect policy. A success clears
+// the strike count, so only consecutive unanswered deaths count, and a
+// young session cannot accumulate them into a teardown, so a half-dead
+// server does not cause reconnect flapping.
+
+// 90 s: past the voice layer's own 60 s reply timeout, so a merely slow reply
+// is settled by the caller first.
+static const uint64_t NOISE_CTRL_REQ_DEADLINE_US = 90000000ULL;
+static const uint64_t NOISE_CTRL_REGISTER_SEND_TIMEOUT_US = 30000000ULL;
+static const uint64_t NOISE_CTRL_REGISTER_ACK_TIMEOUT_US = 30000000ULL;
+static const uint64_t NOISE_CTRL_WATCHDOG_MIN_SESSION_AGE_US = 60000000ULL;
+static const uint32_t NOISE_CTRL_WATCHDOG_STRIKES = 2;
+
+typedef enum {
+    NOISE_CTRL_WATCHDOG_NONE = 0,
+    NOISE_CTRL_WATCHDOG_FAIL_STREAM,
+    NOISE_CTRL_WATCHDOG_RECONNECT,
+} noise_ctrl_watchdog_action_t;
+
+// Per-session tally of daemon request streams, owned by the session task and
+// reset as each session is set up.
+typedef struct {
+    uint32_t strikes;
+    uint32_t successes;
+} noise_ctrl_req_watch_t;
+
+static inline void noise_ctrl_req_watch_stream_failed(
+    noise_ctrl_req_watch_t *watch) {
+    watch->strikes++;
+}
+
+static inline void noise_ctrl_req_watch_stream_succeeded(
+    noise_ctrl_req_watch_t *watch) {
+    watch->successes++;
+    watch->strikes = 0;
+}
+
+// A stream that has had any reply frame is alive however long it runs; only a
+// stream met with total silence can hit the deadline.
+static inline noise_ctrl_watchdog_action_t noise_ctrl_req_stream_verdict(
+    bool any_reply, uint64_t now_us, uint64_t opened_us) {
+    if (any_reply) return NOISE_CTRL_WATCHDOG_NONE;
+    return now_us - opened_us >= NOISE_CTRL_REQ_DEADLINE_US
+               ? NOISE_CTRL_WATCHDOG_FAIL_STREAM
+               : NOISE_CTRL_WATCHDOG_NONE;
+}
+
+// Two legs, so time the register frame spends queued behind the DMA
+// headroom gate is not charged against the server's ack: unsent, the
+// deadline runs from the session coming up; once sent
+// (register_sent_us != 0), it runs from the send.
+static inline bool noise_ctrl_register_ack_timed_out(
+    bool acked, uint64_t now_us, uint64_t session_up_us,
+    uint64_t register_sent_us) {
+    if (acked) return false;
+    if (register_sent_us == 0) {
+        return now_us - session_up_us >= NOISE_CTRL_REGISTER_SEND_TIMEOUT_US;
+    }
+    return now_us - register_sent_us >= NOISE_CTRL_REGISTER_ACK_TIMEOUT_US;
+}
+
+static inline noise_ctrl_watchdog_action_t
+noise_ctrl_session_watchdog_verdict(const noise_ctrl_req_watch_t *watch,
+                                    uint64_t now_us,
+                                    uint64_t session_up_us) {
+    if (watch->strikes < NOISE_CTRL_WATCHDOG_STRIKES) {
+        return NOISE_CTRL_WATCHDOG_NONE;
+    }
+    if (now_us - session_up_us < NOISE_CTRL_WATCHDOG_MIN_SESSION_AGE_US) {
+        return NOISE_CTRL_WATCHDOG_NONE;
+    }
+    return NOISE_CTRL_WATCHDOG_RECONNECT;
+}
+
 typedef void (*noise_ctrl_status_cb)(const char *status);
 
 typedef cJSON *(*noise_ctrl_command_cb)(const char *command, cJSON *params,

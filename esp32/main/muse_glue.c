@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "esp_system.h"
 #include "esp_netif.h"
 #include "esp_timer.h"
@@ -77,6 +78,31 @@ _Static_assert(MUSE_WIFI_SAVED_MAX >= WIFI_KNOWN_MAX, "room for every saved netw
 
 static EventGroupHandle_t s_ready;
 static TaskHandle_t s_keeper;
+#if CONFIG_MUSE_BENCH_BOOT_PRESSURE
+static void *s_boot_pressure;
+static portMUX_TYPE s_boot_pressure_lock = portMUX_INITIALIZER_UNLOCKED;
+
+/* Free the bench pressure block exactly once, whichever release
+ * path gets there first (session up, or the failsafe timer). */
+static void boot_pressure_release(const char *why)
+{
+    void *p = NULL;
+    portENTER_CRITICAL(&s_boot_pressure_lock);
+    p = s_boot_pressure;
+    s_boot_pressure = NULL;
+    portEXIT_CRITICAL(&s_boot_pressure_lock);
+    if (p) {
+        free(p);
+        ESP_LOGW(TAG, "bench boot pressure: released (%s)", why);
+    }
+}
+
+static void boot_pressure_failsafe(void *arg)
+{
+    (void)arg;
+    boot_pressure_release("failsafe 10 s");
+}
+#endif
 
 // Link config lives in NVS, which tasks with PSRAM stacks must not touch, so
 // Muse reads these copies and the keeper task does the flash I/O.
@@ -653,6 +679,33 @@ void muse_glue_start(void) {
     // First, before Link's Wi-Fi, BLE and tunnel and Muse's display take and
     // fragment internal RAM: the CPU's light-sleep retention memory.
     muse_input_power_init();
+#if CONFIG_MUSE_BENCH_BOOT_PRESSURE
+    /* Bench stress only (never in a formal build): hold internal RAM
+     * across the boot-connect window, standing in for the extra
+     * transient pressure that turns the boot audio/DMA race from
+     * occasional into every-boot. Sized and shaped from measurement:
+     * a 6 KiB hold left the unfixed boot ~21 KiB internal free at
+     * audio-init time and changed nothing, and 12 KiB still did not
+     * reproduce; 16 KiB reproduces (the wake spike crashed at a
+     * ~12 KiB floor) but held indefinitely it also starves the
+     * tunnel bring-up, which the fixed boot legitimately waits for.
+     * So the block is big (16 KiB, covering the ~4.4 s audio-init
+     * moment with force) but time-boxed: released when the session
+     * first comes up, or by a 10 s failsafe, whichever is first.
+     * The fixed boot starts audio only after release either way. */
+    s_boot_pressure = heap_caps_malloc(16 * 1024, MALLOC_CAP_INTERNAL);
+    ESP_LOGW(TAG, "bench boot pressure: %s", s_boot_pressure ? "16 KiB held" : "alloc failed");
+    if (s_boot_pressure) {
+        const esp_timer_create_args_t targs = {
+            .callback = boot_pressure_failsafe,
+            .name = "bootpress",
+        };
+        esp_timer_handle_t t = NULL;
+        if (esp_timer_create(&targs, &t) == ESP_OK) {
+            esp_timer_start_once(t, 10LL * 1000 * 1000);
+        }
+    }
+#endif
     s_ready = xEventGroupCreate();
     muse_link_register(&s_ops);
     muse_input_set_console_hook(sdk_token_console_command);
@@ -714,6 +767,13 @@ void muse_glue_led_state(led_state_t state) {
             st = MUSE_LINK_ERROR;
             break;
     }
+#if CONFIG_MUSE_BENCH_BOOT_PRESSURE
+    /* Release before publishing the state: muse_app.c polls it, and a
+     * boot that sees ONLINE must find the pressure already gone. */
+    if (st == MUSE_LINK_ONLINE) {
+        boot_pressure_release("session up");
+    }
+#endif
     muse_link_set_state(st);
     // Pairing, provisioning and unpair all move the LED; pick up their config.
     keeper_kick(KEEP_RELOAD);

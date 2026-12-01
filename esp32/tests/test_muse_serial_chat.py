@@ -14,7 +14,7 @@
 # limitations under the License.
 
 """Typed turns over the serial console: the board's side (muse_chat_text.c) against
-the host's (tools/muse/chat.py), and how tools/muse/avatar.py reads Muse's reply."""
+the host's (tools/muse/chat.py)."""
 
 from __future__ import annotations
 
@@ -33,7 +33,6 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools" / "muse"))
 
-import avatar  # noqa: E402
 import chat  # noqa: E402
 
 CONSOLE_LINE = 400   # muse_chat_text.c
@@ -162,32 +161,6 @@ class ReplyTest(unittest.TestCase):
         r.feed({"type": "text", "msg": 0, "text": "Hel"})
         r.feed({"type": "message_done", "msg": 0, "bytes": 5})
         self.assertFalse(r.intact())
-
-
-class ExtractTest(unittest.TestCase):
-    code = (ROOT / "avatar" / "muse_pixel.c").read_text()
-
-    def test_finds_the_file(self) -> None:
-        for reply in (
-            f"Here I am:\n\n```c\n{self.code}```\n",
-            f"```c\n{self.code}",
-            self.code,
-            f"```\nint x;\n```\n\n```c\n{self.code}```\nThat's me.",
-        ):
-            self.assertEqual(avatar.extract_c(reply), self.code.strip() + "\n")
-
-    def test_no_file(self) -> None:
-        self.assertIsNone(avatar.extract_c("NO AVATAR: looked in my profile"))
-        self.assertIsNone(avatar.extract_c("```c\nint main(void) { return 0; }\n```\n"))
-
-    def test_description(self) -> None:
-        copyright = self.code.split("\n", 1)[0]
-        apache = "/*\n * Copyright (c) Meta Platforms, Inc. and affiliates.\n *\n * Licensed under the Apache License.\n */"
-        for header in (copyright, apache):
-            for body in ("/*\n * Pip: a round teal owl\n * with amber eyes.\n */\n", "// Pip: a round teal owl\n// with amber eyes.\n"):
-                self.assertEqual(avatar.description(f"{header}\n\n{body}#include <math.h>\n"),
-                                 "Pip: a round teal owl with amber eyes.")
-            self.assertIsNone(avatar.description(f"{header}\n\n#include <math.h>\n"))
 
 
 class PacingTest(unittest.TestCase):

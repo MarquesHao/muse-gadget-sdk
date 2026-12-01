@@ -1,0 +1,6 @@
+# Wake-word spike 2 overlay — LAST in the defaults chain, bench only.
+# Turns on the microWakeWord tiny-model spike (TFLite Micro +
+# vendored microfrontend + embedded r2a "hey muse" model). Unlike
+# spike 1 it needs no model partition and no ESP-SR model selection:
+# the stock partition table stays, only the app is reflashed.
+CONFIG_MUSE_WAKE_SPIKE2=y

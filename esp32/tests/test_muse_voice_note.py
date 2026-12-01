@@ -48,7 +48,7 @@ def riff_header(rate):
 
 # The POST /chat/stream envelope around the base64 WAV, written out rather than
 # read from muse_chat_priv.h: changing what the device sends must change this.
-HEAD = (b'{"message":"","output_modality":"text","device":"mcu-wearable","items":[{"type":"file",'
+HEAD = (b'{"message":"","output_modality":"voice","device":"mcu-wearable","items":[{"type":"file",'
         b'"mime_type":"audio/wav","filename":"voice_note.wav","data_base64":"')
 TAIL = b'"}]}'
 
@@ -198,7 +198,7 @@ class VoiceNoteHelpers(unittest.TestCase):
         self.assertEqual(body, HEAD + base64.b64encode(riff_header(16000) + pcm) + TAIL)
         request = json.loads(body)
         wav = base64.b64decode(request['items'][0].pop('data_base64'), validate=True)
-        self.assertEqual(request, {'message': '', 'output_modality': 'text', 'device': 'mcu-wearable', 'items': [
+        self.assertEqual(request, {'message': '', 'output_modality': 'voice', 'device': 'mcu-wearable', 'items': [
             {'type': 'file', 'mime_type': 'audio/wav', 'filename': 'voice_note.wav'}]})
         self.assertEqual(wav, riff_header(16000) + pcm)
         with wave.open(io.BytesIO(wav)) as w:
@@ -245,6 +245,7 @@ static int64_t open_stream(kind_t kind, const char *verb, const char *path, cons
     return 7;
 }
 static void mark(mark_t) {}
+static void disconnect(const char *) {}
 static int64_t now_us(void) { return 4242; }
 static const char *failed = "-";
 static void turn_fail(const char *why) { failed = why; s_turn.phase = P_IDLE; }
@@ -252,10 +253,21 @@ extern "C" void muse_state_page(const char *, int *cols, int *lines) { *cols = 1
 '''
 
 HATCH_MAIN = r'''
+/* The extracted span grew in 1123t: it also carries the held-note
+ * record/resend pair (record_hold/send_held_note) and finish_hold's
+ * declaration. finish_hold itself lives past send_chat, outside the
+ * span, so it is stubbed here; the pair is referenced from main so
+ * the TU links clean — their behaviour is covered by
+ * tests/test_muse_stt.py and the bench, not by this harness. */
+static bool finish_hold(void) { return true; }   /* "turn handled", like the real one on every path */
+
 /* argv: bytes the mic adds between polls, 1 to release after the last of
  * stdin, and receive sizes ("-" for none). Prints the outcome, then the body. */
 int main(int argc, char **argv)
 {
+    (void)&record_hold;
+    (void)&send_held_note;
+    (void)&finish_hold;
     CHECK(argc == 4);
     size_t step = strtoul(argv[1], nullptr, 10), cap = 1 << 21;
     bool release = argv[2][0] == '1';
@@ -324,6 +336,7 @@ class HatchVoiceNote(NoteRequestAssertions, unittest.TestCase):
 #include "host_compat.h"
 #include "minimp3.h"
 #include "muse_chat_priv.h"
+#include "muse_stt.h"
 #define ESP_LOGI(...) ((void)0)
 /* Not assert(): the fakes must still check under -DNDEBUG. */
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c); exit(3); } } while (0)

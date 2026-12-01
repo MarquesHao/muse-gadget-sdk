@@ -830,6 +830,41 @@ bool muse_hatch_ready(void)
     return s_events && muse_link_hatch_linked() && muse_wifi_connected() && muse_link_req_ready();
 }
 
+/* Judge probes belong to the Hatch session (muse_chat_session.cpp);
+ * this backend has no wake feature, so the arm is accepted and
+ * ignored — a turn here proceeds unjudged, the safe direction. */
+void muse_hatch_turn_arm_judge(const char *note_message)
+{
+    (void)note_message;
+}
+
+/* The follow-up suppression likewise: this backend has no STT
+ * API path and never sees a transcript, so the arm is accepted
+ * and ignored (1123y) — a window take here sends as it always
+ * has, the safe direction. */
+void muse_hatch_turn_arm_followup(void)
+{
+}
+
+/* The reply-side closing likewise (1123y fixup 3): this
+ * backend never holds a reply's full text to judge, so the
+ * answer is always no — the window opens as it always has,
+ * the safe direction. */
+bool muse_hatch_turn_reply_close_token(void)
+{
+    return false;
+}
+
+#if CONFIG_LV_USE_SNAPSHOT
+/* Bench arm for a judgment this backend never makes: refused,
+ * like the arm above is ignored. */
+bool muse_hatch_bench_reply(const char *text)
+{
+    (void)text;
+    return false;
+}
+#endif
+
 void muse_hatch_turn_begin(void)
 {
     end_turn();

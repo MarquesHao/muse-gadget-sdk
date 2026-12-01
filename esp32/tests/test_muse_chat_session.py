@@ -45,6 +45,10 @@ class ChatSession(unittest.TestCase):
 #include "cJSON.h"
 #include "minimp3.h"
 #include "muse_chat_priv.h"
+#include "muse_wake_core.h"
+#include "muse_follow_core.h"
+#include "muse_stt.h"
+#include "muse_tts.h"
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
 #include "muse_review.h"
 #include "muse_text.h"
@@ -55,6 +59,10 @@ class ChatSession(unittest.TestCase):
 static turn_t s_turn;
 static pending_t s_pending;
 static std::atomic<bool> s_incoming{false};
+static std::atomic<uint32_t> s_gen{0};
+static std::atomic<bool> s_arm_judge{false};
+static char s_arm_note_msg[512];
+static std::atomic<bool> s_arm_followup{false};
 static std::atomic<bool> s_incoming_used{true};
 static char s_reply_shown[EV_TEXT];
 static int64_t s_last_seq, s_last_row_seq, s_marks[4];
@@ -100,6 +108,45 @@ bool muse_hatch_configured() { return true; }
 static void resampler_init(resampler_t *, int, int) {}
 static void on_dictation_end(bool) {}
 static void log_marks() {}
+/* finish_hold (1123t, in the extracted span) talks to the external
+ * transcription API on the device; here the attempt always fails at
+ * the transport, and the held note's resend is stubbed as sent — the
+ * STT core itself is covered by tests/test_muse_stt.py. */
+static bool send_held_note(void) { return true; }
+static void hold_release(void) {}
+muse_stt_outcome_t muse_stt_transcribe(const uint8_t *, size_t, char *, size_t, int *status, int64_t *ms) {
+    if (status) *status = 0;
+    if (ms) *ms = 0;
+    return MUSE_STT_FAIL_NET;
+}
+const char *muse_stt_outcome_name(muse_stt_outcome_t) { return "stub"; }
+void muse_stt_wav_header(uint8_t *out, uint32_t, uint32_t) { memset(out, 0, MUSE_STT_WAV_HEADER); }
+/* tts_fetch (1123u, in the extracted span) asks the external speech
+ * API first when one is selected; here none ever is, so the fetch is
+ * the VM's stream as before — the TTS core itself is covered by
+ * tests/test_muse_tts.py. tts_data/decode are defined past the
+ * extracted span; the sink in the span feeds these stubs instead. */
+bool muse_tts_api_selected(void) { return false; }
+uint32_t muse_tts_abort_epoch(void) { return 0; }
+muse_tts_outcome_t muse_tts_synthesize(const char *, size_t, muse_tts_sink_t, void *,
+                                       muse_tts_stats_t *stats, uint32_t,
+                                       muse_tts_abort_check_t, void *) {
+    if (stats) *stats = {};
+    return MUSE_TTS_FAIL_NET;
+}
+muse_tts_action_t muse_tts_action(size_t fed) { return fed ? MUSE_TTS_PLAY : MUSE_TTS_PLATFORM; }
+const char *muse_tts_outcome_name(muse_tts_outcome_t) { return "stub"; }
+static void tts_data(const uint8_t *, size_t) {}
+static void decode(void) {}
+/* Most cases here are the speaker-off ones: replies are shown, not fetched.
+ * The held-reply cases turn the fake speaker on (one goes to text mode). */
+static bool fake_speaker_on;
+bool muse_settings_speaker_on(void) { return fake_speaker_on; }
+static int fake_gadget_mode;
+int muse_settings_gadget_mode(void) { return fake_gadget_mode; }
+#define MUSE_GADGET_MODE_TEXT 1
+/* start_tts readies the decoder for a fetch the speaker-off cases never make. */
+void mp3dec_init(mp3dec_t *) {}
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
 /* The real review store, read back whole: one page holds all of it here. */
 int muse_chat_caption_page(const char *text, int, char *out, size_t cap) {
@@ -109,8 +156,16 @@ void muse_text_to_ascii(char *, size_t) {}
 void muse_text_to_caption(char *, size_t) {}
 #endif
 ''' + kinds + r'''static char chat_body[256];
+static int tts_fetches;
+static char tts_path[288];
 static int64_t open_stream(kind_t kind, const char *verb, const char *path, const char *, const char *,
                            const char *body, bool end_body) {
+    if (kind == K_TTS) {   /* a speech fetch: record which message it asks for */
+        assert(!strcmp(verb, "GET") && end_body);
+        tts_fetches++;
+        strlcpy(tts_path, path, sizeof(tts_path));
+        return 9;
+    }
     assert(kind == K_CHAT && !strcmp(verb, "POST") && !strcmp(path, "/chat/stream") && body && end_body);
     strlcpy(chat_body, body, sizeof(chat_body));
     return 7;
@@ -122,6 +177,7 @@ static bool send_reset(int64_t) { return true; }
 static void begin(bool typed = false) {
     clock_us = 12345;
     assert(turn_start(s_turn.gen + 1, typed));
+    s_gen.store(s_turn.gen);   /* a begin is accepted only while the two are equal (1123v) */
     s_turn.phase = P_WAIT_REPLY;
     s_turn.chat_us = clock_us;
     s_turn.acked = true;
@@ -335,18 +391,20 @@ static void typed_reply_at_cap(bool finished, bool busy) {
     assert(!strcmp(console_fields, finished && !busy ? "\"messages\":1,\"complete\":true"
                                                      : "\"messages\":1,\"complete\":false"));
 }
-/* A dictated turn names the device, so Muse keeps its reply short and plain;
- * a typed one doesn't. Both still ask for text. */
+/* A dictated turn names the device, so Muse keeps its reply short and plain,
+ * and asks for a voice-modality reply so the reply can be spoken; a typed one
+ * names nothing and still asks for text. */
 static void chat_request(bool spoken) {
     chat_body[0] = '\0';
     if (spoken) {
         assert(turn_start(s_turn.gen + 1, false));
+        s_gen.store(s_turn.gen);   /* as in begin(): acceptance means the two are equal */
         post_chat(" Hi");
     } else {
         text_begin("Hi");
     }
     assert(s_turn.phase == P_WAIT_REPLY && s_turn.text == !spoken);
-    assert(!strcmp(chat_body, spoken ? "{\"message\":\"Hi\",\"output_modality\":\"text\",\"device\":\"mcu-wearable\"}"
+    assert(!strcmp(chat_body, spoken ? "{\"message\":\"Hi\",\"output_modality\":\"voice\",\"device\":\"mcu-wearable\"}"
                                      : "{\"message\":\"Hi\",\"output_modality\":\"text\"}"));
 }
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
@@ -677,7 +735,177 @@ static void late_rows_by_their_own_order_and_content() {
     assert(s_turn.nmsgs == 3 && !strcmp(s_turn.msgs[0].id, "late") && s_turn.msgs[0].done);
     assert(s_turn.msgs[0].len == 6 && s_turn.msgs[1].done && !strcmp(s_turn.msgs[2].id, "outer"));
 }
+/* Spoken turns (the fake speaker is on): finished messages are held until
+ * the reply settles, and only the last of them is ever fetched. */
+static void held_until_settle_then_only_last() {
+    fake_speaker_on = true;
+    tts_fetches = 0;
+    begin();
+    event("message.assistant", "first", "note", "Working on it");
+    event("message.assistant", "second", "note", "Still working");
+    event("message.assistant", "third", "note", "The answer");
+    assert(s_turn.nmsgs == 3 && s_turn.held_since_us);
+    for (int i = 0; i < 3; i++) assert(s_turn.msgs[i].tts == TTS_HELD);
+    release_held();   /* the last event just arrived: nothing has settled yet */
+    for (int i = 0; i < 3; i++) assert(s_turn.msgs[i].tts == TTS_HELD);
+    clock_us += SETTLE_US + 1;
+    release_held();
+    assert(s_turn.msgs[0].tts == TTS_FINISHED && s_turn.msgs[1].tts == TTS_FINISHED);
+    assert(s_turn.msgs[2].tts == TTS_QUEUED && !s_turn.held_since_us);
+    start_tts();
+    assert(s_turn.msgs[2].tts == TTS_ACTIVE && s_turn.tts_msg == 2);
+    assert(tts_fetches == 1 && strstr(tts_path, "message_id=third"));
+    fake_speaker_on = false;
+}
+static void single_message_held_for_the_settle_only() {
+    fake_speaker_on = true;
+    tts_fetches = 0;
+    begin();
+    event("message.assistant", "only", "note", "The whole answer");
+    assert(s_turn.msgs[0].tts == TTS_HELD);
+    release_held();
+    assert(s_turn.msgs[0].tts == TTS_HELD && !tts_fetches);
+    clock_us += SETTLE_US + 1;
+    release_held();
+    assert(s_turn.msgs[0].tts == TTS_QUEUED);
+    start_tts();
+    assert(s_turn.msgs[0].tts == TTS_ACTIVE && tts_fetches == 1 && strstr(tts_path, "message_id=only"));
+    fake_speaker_on = false;
+}
+static void held_messages_die_with_the_turn() {
+    fake_speaker_on = true;
+    tts_fetches = 0;
+    begin();
+    event("message.assistant", "first", "note", "Working on it");
+    event("message.assistant", "second", "note", "The answer");
+    assert(s_turn.msgs[0].tts == TTS_HELD && s_turn.msgs[1].tts == TTS_HELD);
+    turn_finish();   /* the press that cancels: the session task ends the turn */
+    clock_us += HOLD_CAP_US + 1;
+    release_held();   /* no longer in a reply phase: nothing is released */
+    assert(s_turn.msgs[0].tts == TTS_HELD && s_turn.msgs[1].tts == TTS_HELD && !tts_fetches);
+    begin();   /* a new turn wipes the held messages with the rest of the state */
+    assert(!s_turn.nmsgs && !s_turn.held_since_us);
+    release_held();
+    assert(!tts_fetches);
+    fake_speaker_on = false;
+}
+static void hold_cap_speaks_without_quiet() {
+    fake_speaker_on = true;
+    tts_fetches = 0;
+    begin();
+    status("working");
+    event("message.assistant", "first", "note", "Working on it");
+    /* Muse keeps working and a fresh message lands every 10 s: the content
+     * clock never ages into the settle or the busy hold... */
+    const char *ids[] = {"second", "third", "fourth", "fifth", "sixth"};
+    for (int k = 0; k < 5; k++) {
+        clock_us += 10 * 1000000LL;
+        event("message.assistant", ids[k], "note", "Still working");
+        release_held();
+        assert(s_turn.held_since_us && s_turn.msgs[s_turn.nmsgs - 1].tts == TTS_HELD);
+    }
+    /* ...but at the cap the latest one is spoken anyway. */
+    clock_us += 11 * 1000000LL;
+    release_held();
+    assert(s_turn.nmsgs == 6 && !s_turn.held_since_us);
+    for (int i = 0; i < 5; i++) assert(s_turn.msgs[i].tts == TTS_FINISHED);
+    assert(s_turn.msgs[5].tts == TTS_QUEUED);
+    fake_speaker_on = false;
+}
+static void streaming_and_busy_do_not_release_early() {
+    fake_speaker_on = true;
+    tts_fetches = 0;
+    begin();
+    status("working");
+    event("delta.message_start", "first", "note");
+    event("delta.text_append", "first", "", "Working on it");
+    event("delta.message_done", "first");
+    event("delta.message_start", "second", "note");
+    event("delta.text_append", "second", "", "The answer");
+    assert(s_turn.msgs[0].tts == TTS_HELD && !s_turn.msgs[1].done);
+    clock_us += SETTLE_US + 1;
+    release_held();   /* the second message is still arriving: nothing is released */
+    assert(s_turn.msgs[0].tts == TTS_HELD && s_turn.msgs[1].tts == TTS_NONE);
+    event("delta.message_done", "second");
+    assert(s_turn.msgs[1].tts == TTS_HELD);
+    clock_us += SETTLE_US + 1;
+    release_held();   /* Muse still says it's working: its hold hasn't run out */
+    assert(s_turn.agent_busy);
+    assert(s_turn.msgs[0].tts == TTS_HELD && s_turn.msgs[1].tts == TTS_HELD);
+    status("online");   /* done now: the settle that already passed releases them */
+    release_held();
+    assert(s_turn.msgs[0].tts == TTS_FINISHED && s_turn.msgs[1].tts == TTS_QUEUED);
+    fake_speaker_on = false;
+}
+static void shown_replies_are_never_held() {
+    /* Text mode: no speech to protect, messages queue at once as before. */
+    fake_speaker_on = true;
+    fake_gadget_mode = MUSE_GADGET_MODE_TEXT;
+    begin();
+    event("message.assistant", "reply", "note", "Shown, not spoken");
+    assert(s_turn.msgs[0].tts == TTS_QUEUED && !s_turn.held_since_us);
+    /* Speaker off in call mode: the same, paced by silence. */
+    fake_speaker_on = false;
+    fake_gadget_mode = 0;
+    begin();
+    event("message.assistant", "reply", "note", "Shown, not spoken");
+    assert(s_turn.msgs[0].tts == TTS_QUEUED && !s_turn.held_since_us);
+}
+/* The closing sentence (1123y fixup 3): a spoken turn whose whole
+ * spoken reply is exactly Muse's sign-off for a note that
+ * carried nothing flags the turn, so the voice task ends the
+ * chain after playing it instead of opening the window. */
+static void close_token_reply_flags_the_turn() {
+    fake_speaker_on = true;
+    s_turn.texts = s_texts;   /* the judgment reads the kept text */
+    begin();
+    event("message.assistant", "only", "note", "好的，收到，结束通话。");
+    assert(s_turn.msgs[0].tts == TTS_HELD && !s_turn.reply_close);
+    clock_us += SETTLE_US + 1;
+    release_held();
+    assert(s_turn.msgs[0].tts == TTS_QUEUED);
+    assert(s_turn.reply_close && muse_hatch_turn_reply_close_token());
+    s_turn.texts = nullptr;
+    fake_speaker_on = false;
+}
+static void close_token_cleared_by_a_second_spoken_message() {
+    fake_speaker_on = true;
+    s_turn.texts = s_texts;
+    begin();
+    event("message.assistant", "first", "note", "好的，收到，结束通话。");
+    clock_us += SETTLE_US + 1;
+    release_held();
+    assert(s_turn.msgs[0].tts == TTS_QUEUED && s_turn.reply_close);
+    /* A later wave speaks again — the sentence itself, once
+     * more: re-judging it would set the flag again, so only
+     * the second-spoken clearing can leave it down. The reply
+     * as a whole is no longer that sentence alone. */
+    event("message.assistant", "second", "note", "好的，收到，结束通话。");
+    clock_us += SETTLE_US + 1;
+    release_held();
+    assert(s_turn.msgs[1].tts == TTS_QUEUED && !s_turn.reply_close);
+    assert(!muse_hatch_turn_reply_close_token());
+    s_turn.texts = nullptr;
+    fake_speaker_on = false;
+}
+static void near_miss_and_shown_replies_and_the_flag() {
+    fake_speaker_on = true;
+    s_turn.texts = s_texts;
+    begin();
+    event("message.assistant", "only", "note", "好的，收到，结束通话。还有一件事");
+    clock_us += SETTLE_US + 1;
+    release_held();
+    assert(s_turn.msgs[0].tts == TTS_QUEUED && !s_turn.reply_close);
+    fake_speaker_on = false;
+    /* Speaker off: the message queues at once, and the flag is
+     * judged on that path too. */
+    begin();
+    event("message.assistant", "only", "note", "好的，收到，结束通话。");
+    assert(s_turn.msgs[0].tts == TTS_QUEUED && s_turn.reply_close);
+    s_turn.texts = nullptr;
+}
 int main(int argc, char **argv) {
+    (void)&finish_hold;   /* defined in the span, called by the service loop (not extracted) */
     assert(argc == 2);
     switch (atoi(argv[1])) {
     case 0: rejected_deltas(); break;
@@ -708,6 +936,15 @@ int main(int argc, char **argv) {
     case 28: others_status_and_late_play(); break;
     case 29: chained_and_mid_stream_replies(); break;
     case 30: late_rows_by_their_own_order_and_content(); break;
+    case 31: held_until_settle_then_only_last(); break;
+    case 32: single_message_held_for_the_settle_only(); break;
+    case 33: held_messages_die_with_the_turn(); break;
+    case 34: hold_cap_speaks_without_quiet(); break;
+    case 35: streaming_and_busy_do_not_release_early(); break;
+    case 36: shown_replies_are_never_held(); break;
+    case 37: close_token_reply_flags_the_turn(); break;
+    case 38: close_token_cleared_by_a_second_spoken_message(); break;
+    case 39: near_miss_and_shown_replies_and_the_flag(); break;
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
     case 18: typed_turns_replace_the_review(); break;
     case 19: review_keeps_the_whole_reply(); break;
@@ -724,8 +961,13 @@ int main(int argc, char **argv) {
         commands = [
             [*shlex.split(os.environ.get('CC', 'cc')), '-std=c11', *flags,
              '-c', str(JSON / 'cJSON.c'), '-o', str(out / 'cjson.o')],
+            [*shlex.split(os.environ.get('CC', 'cc')), '-std=c11', *flags,
+             '-c', str(ROOT / 'components/muse/muse_wake_core.c'), '-o', str(out / 'wakecore.o')],
+            [*shlex.split(os.environ.get('CC', 'cc')), '-std=c11', *flags,
+             '-c', str(ROOT / 'components/muse/muse_follow_core.c'), '-o', str(out / 'followcore.o')],
             [*shlex.split(os.environ.get('CXX', 'c++')), '-std=gnu++17', *flags,
-             str(out / 'session.cpp'), str(out / 'cjson.o'), '-o', str(out / 'session')],
+             str(out / 'session.cpp'), str(out / 'cjson.o'), str(out / 'wakecore.o'), str(out / 'followcore.o'),
+             '-o', str(out / 'session')],
         ]
         # The Watcher keeps whole replies for review: the same handlers, with the
         # real review store and fake FreeRTOS/heap headers.
@@ -744,7 +986,8 @@ int main(int argc, char **argv) {
             [*shlex.split(os.environ.get('CC', 'cc')), '-std=gnu11', *flags, *watcher,
              '-c', str(ROOT / 'components/muse/muse_review.c'), '-o', str(out / 'review.o')],
             [*shlex.split(os.environ.get('CXX', 'c++')), '-std=gnu++17', *flags, *watcher,
-             str(out / 'session.cpp'), str(out / 'cjson.o'), str(out / 'review.o'), '-o', str(out / 'session-watcher')],
+             str(out / 'session.cpp'), str(out / 'cjson.o'), str(out / 'wakecore.o'), str(out / 'followcore.o'),
+             str(out / 'review.o'), '-o', str(out / 'session-watcher')],
         ]
         for command in commands:
             result = subprocess.run(command, capture_output=True, text=True)
@@ -846,3 +1089,86 @@ int main(int argc, char **argv) {
 
     def test_late_turn_takes_chained_rows_and_never_half_a_message(self):
         self.run_case(29)
+
+    def test_spoken_turn_speaks_only_its_last_message_after_the_settle(self):
+        self.run_case(31)
+
+    def test_single_spoken_reply_waits_only_for_the_settle(self):
+        self.run_case(32)
+
+    def test_held_messages_are_never_spoken_after_the_turn_is_cancelled(self):
+        self.run_case(33)
+
+    def test_held_reply_is_spoken_at_the_cap_when_the_content_never_quiets(self):
+        self.run_case(34)
+
+    def test_streaming_message_and_busy_agent_do_not_release_held_ones(self):
+        self.run_case(35)
+
+    def test_shown_replies_in_text_mode_or_speaker_off_are_not_held(self):
+        self.run_case(36)
+
+    def test_close_token_reply_flags_the_turn(self):
+        self.run_case(37)
+
+    def test_close_token_cleared_by_a_second_spoken_message(self):
+        self.run_case(38)
+
+    def test_near_miss_and_shown_replies_and_the_flag(self):
+        self.run_case(39)
+
+
+class SttFallbackMarkTest(unittest.TestCase):
+    """1123v (C3): an STT fallback note labels itself unreliable.
+
+    The fallback itself (send_held_note) is unchanged; what is
+    new is the labelling — the fixed log line, the console row,
+    and the warning carried in the note's own "message" field,
+    the field a judge probe already uses to explain itself.
+    These are source invariants: the labelling paths run on the
+    session task against a live endpoint, which the host harness
+    above does not extract.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.session = (ROOT / 'components/muse/muse_chat_session.cpp').read_text()
+
+    def segment(self, start: str, end: str) -> str:
+        i = self.session.index(start)
+        return self.session[i:self.session.index(end, i)]
+
+    def test_note_message_rides_on_its_own_flag(self):
+        # open_note's explained head keys on note_msg_on, not on
+        # the judge flag, so a fallback can use it too; the judge
+        # arm sets the flag, keeping its behaviour identical.
+        open_note = self.segment('static bool open_note(', 'static bool send_held_note(')
+        self.assertIn('if (s_turn.note_msg_on && s_turn.note_msg[0])', open_note)
+        self.assertNotIn('s_turn.judge && s_turn.note_msg[0]', open_note)
+        turn_start = self.segment('static bool turn_start(', 'static void turn_begin(')
+        self.assertIn('s_turn.note_msg_on = true;', turn_start)
+
+    def test_both_fallback_entries_are_marked(self):
+        finish = self.segment('static bool finish_hold(void)\n{', '/* ---- Turn: reply ---- */')
+        self.assertEqual(finish.count('mark_stt_fallback('), 2)
+        self.assertIn('mark_stt_fallback("out of memory");', finish)
+        self.assertIn('mark_stt_fallback(muse_stt_outcome_name(outcome));', finish)
+        # The fallback itself is untouched: both entries still
+        # send the held note, and success still posts the text.
+        self.assertEqual(finish.count('done = send_held_note();'), 2)
+        self.assertIn('post_chat(text);', finish)
+
+    def test_the_mark_cannot_leak_into_the_next_turn(self):
+        # turn_start value-initialises the whole turn struct
+        # (only the buffer pointers are restored), so note_msg_on
+        # starts false and note_msg empty on every turn: a
+        # fallback's warning can only ride its own note.
+        turn_start = self.segment('static bool turn_start(', 'static void turn_begin(')
+        self.assertIn('s_turn = turn_t{};', turn_start)
+
+    def test_the_mark_names_itself_in_log_console_and_note(self):
+        mark = self.segment('static void mark_stt_fallback(', '/*\n * The release of an API turn')
+        self.assertIn('"stt api: transcript unreliable (platform fallback: %s)"', mark)
+        self.assertIn('muse_hatch_console("stt_fallback", why, nullptr);', mark)
+        self.assertIn('平台转写不可靠', mark)
+        self.assertIn('s_turn.note_msg_on = true;', mark)
