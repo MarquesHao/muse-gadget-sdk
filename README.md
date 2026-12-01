@@ -31,6 +31,8 @@
 2. 构建固件：ESP-IDF v6.0.3，overlay 用 `esp32/devices/sdkconfig.muse-gadget-v1`（台架调试用 `sdkconfig.muse-bench`）
 3. esptool 刷入，WiFi 在设备设置页里配
 
+完整步骤（准备清单、配对绑定、构建配置、刷机、配网、日常使用、常见问题）见 [使用教程](docs/使用教程.md)。
+
 说明一句：这是个人自用项目，按我自己的台架环境长出来的，不保证在别的环境开箱即用；想照着做可以参考，但请先看懂再动手。
 
 ## 项目结构
